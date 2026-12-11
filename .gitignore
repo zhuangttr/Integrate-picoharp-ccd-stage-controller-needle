@@ -1,0 +1,31 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Session outputs & experimental raw data (large binaries)
+sessions/
+demo_session/
+*.tif
+*.tiff
+*.ptu
+*.bin
+
+# Local machine-specific configs
+config.local.json
+app_config.json
+
+# OS & IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
