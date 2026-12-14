@@ -150,7 +150,11 @@ def test_stage_fc401_hardware_pacing_and_10nm_resolution() -> None:
         move_go_delay_ms=50,
         poll_interval_ms=60,
     )
-    assert StageConfig().um_per_pulse == pytest.approx(0.01)
+    default_cfg = StageConfig()
+    assert default_cfg.um_per_pulse == pytest.approx(0.01)
+    assert default_cfg.command_delay_ms >= 500
+    assert default_cfg.move_go_delay_ms >= 500
+    assert default_cfg.poll_interval_ms >= 500
 
     stage = StageFC401(cfg)
     fake = _FakeFC401Serial()
@@ -168,4 +172,10 @@ def test_stage_fc401_hardware_pacing_and_10nm_resolution() -> None:
     for (t0, c0), (t1, c1) in zip(fake.tx_log, fake.tx_log[1:]):
         gap_ms = (t1 - t0) * 1000.0
         assert gap_ms >= 30.0, f"Gap too small between {c0!r} and {c1!r}: {gap_ms:.1f} ms"
+
+    # Verify emergency stop l: is sent immediately without waiting for command_delay_ms
+    t_before = time.monotonic()
+    stage.stop(emergency=True)
+    assert (time.monotonic() - t_before) < 0.03
+    assert fake.tx_log[-1][1] == "l:"
     stage.disconnect()

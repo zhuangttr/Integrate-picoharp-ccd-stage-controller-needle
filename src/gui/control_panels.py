@@ -517,18 +517,20 @@ class ControlPanel(QWidget):
         self.stage_limit_spin.setToolTip("FC-401 のソフトリミット（SoftWareJoyStick 標準: ±15000 µm = ±15 mm）")
 
         self.stage_cmd_delay_spin = QSpinBox()
-        self.stage_cmd_delay_spin.setRange(20, 2000)
-        self.stage_cmd_delay_spin.setSingleStep(20)
+        self.stage_cmd_delay_spin.setRange(50, 5000)
+        self.stage_cmd_delay_spin.setSingleStep(100)
         self.stage_cmd_delay_spin.setSuffix(" ms")
-        self.stage_cmd_delay_spin.setValue(int(getattr(config.stage, "command_delay_ms", 180)))
-        self.stage_cmd_delay_spin.setToolTip("FC-401 へ送る命令間の最小休止時間。COMMAND ER / ビープが出る場合は増やしてください。")
+        self.stage_cmd_delay_spin.setValue(int(getattr(config.stage, "command_delay_ms", 600)))
+        self.stage_cmd_delay_spin.setToolTip(
+            "FC-401 へ送る全命令間の最小休止時間（標準 600 ms = 0.6秒。連続通信エラーが出る場合は 1000 ms などに拡大してください）。"
+        )
 
         self.stage_poll_spin = QSpinBox()
-        self.stage_poll_spin.setRange(50, 2000)
-        self.stage_poll_spin.setSingleStep(20)
+        self.stage_poll_spin.setRange(100, 5000)
+        self.stage_poll_spin.setSingleStep(100)
         self.stage_poll_spin.setSuffix(" ms")
-        self.stage_poll_spin.setValue(int(getattr(config.stage, "poll_interval_ms", 220)))
-        self.stage_poll_spin.setToolTip("移動完了待ち中の q: 問い合わせ間隔。")
+        self.stage_poll_spin.setValue(int(getattr(config.stage, "poll_interval_ms", 600)))
+        self.stage_poll_spin.setToolTip("移動完了待ち中の q: 問い合わせ間隔（標準 600 ms = 0.6秒）。")
 
         form.addRow("FC-401 ポート:", self.stage_port_combo)
         form.addRow("FC-401 ボーレート:", self.stage_baud_spin)
@@ -677,8 +679,8 @@ class ControlPanel(QWidget):
             sp.setRange(-lim_um, lim_um)
         cmd_delay = int(self.stage_cmd_delay_spin.value())
         config.stage.command_delay_ms = cmd_delay
-        config.stage.move_go_delay_ms = max(250, int(round(cmd_delay * 1.4)))
-        config.stage.poll_interval_ms = int(self.stage_poll_spin.value())
+        config.stage.move_go_delay_ms = max(cmd_delay, 500)
+        config.stage.poll_interval_ms = max(cmd_delay, int(self.stage_poll_spin.value()))
         config.dispenser.port = dp_port or config.dispenser.port
         config.dispenser.baudrate = int(self.disp_baud_spin.value())
         config.camera.exposure_ms = float(self.cam_exp_spin.value())

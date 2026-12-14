@@ -19,9 +19,9 @@ class StageConfig:
     y_max_um: float = 15000.0
     backlash_um: float = 0.0
     settle_ms: int = 150
-    command_delay_ms: int = 180  # 全シリアル命令間の最小待機時間 (ms)
-    move_go_delay_ms: int = 250  # a:w -> g 間および g 送信後の待機時間 (ms)
-    poll_interval_ms: int = 220  # 移動完了待ち q: ポーリング間隔 (ms)
+    command_delay_ms: int = 600  # FC-401 全シリアル命令間の最小待機時間 (ms; 標準 0.6s)
+    move_go_delay_ms: int = 600  # a:w -> q: -> g 各ステップ間の待機時間 (ms; 標準 0.6s)
+    poll_interval_ms: int = 600  # 移動完了待ち q: ポーリング間隔 (ms; 標準 0.6s)
     simulation: bool = True
 
 

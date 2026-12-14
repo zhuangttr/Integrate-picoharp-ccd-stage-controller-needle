@@ -281,11 +281,12 @@ class StageFC401:
         px = self._um_to_pulses(target_x)
         py = self._um_to_pulses(target_y)
         cmd = f"a:w{self._format_pulse_axis(px)}{self._format_pulse_axis(py)}"
-        go_delay_s = max(0.05, self.config.move_go_delay_ms / 1000.0)
+        go_delay_s = max(self.config.command_delay_ms, self.config.move_go_delay_ms, 50) / 1000.0
 
         # 移動開始前に残留コマンドエラー(1)があればクリアしつつ Ready(R) を確認
         self._wait_hardware_ready(stop_event, clear_stale_cmd_err=True)
 
+        already_ready_after_go = False
         max_attempts = 3
         for attempt in range(1, max_attempts + 1):
             self._check_stop(stop_event)
@@ -314,10 +315,12 @@ class StageFC401:
                         self._interruptible_sleep(go_delay_s, stop_event)
                         continue
                     self._check_q_status_errors(q_go, parts_go)
+                already_ready_after_go = bool(parts_go and parts_go[-1].upper().startswith("R"))
                 break
 
         if wait:
-            self._wait_hardware_ready(stop_event)
+            if not already_ready_after_go:
+                self._wait_hardware_ready(stop_event)
             self._interruptible_sleep(self.config.settle_ms / 1000.0, stop_event)
             with self._lock:
                 self._x_um, self._y_um = self._query_position_hardware(stop_event=stop_event)
@@ -472,7 +475,7 @@ class StageFC401:
         stop_event: threading.Event | None,
         clear_stale_cmd_err: bool = False,
     ) -> None:
-        poll_s = max(0.05, float(self.config.poll_interval_ms) / 1000.0)
+        poll_s = max(self.config.command_delay_ms, self.config.poll_interval_ms, 50) / 1000.0
         empty_retries = 0
         stale_cleared = False
         while True:
