@@ -20,9 +20,11 @@ demo_session/
 *.ptu
 *.bin
 
-# Local machine-specific configs
+# Local machine-specific configs & runtime outputs
 config.local.json
 app_config.json
+registered_points.json
+native/StageBtHub/StageBtHub.exe
 
 # OS & IDE
 .DS_Store

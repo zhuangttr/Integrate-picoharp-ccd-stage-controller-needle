@@ -10,7 +10,7 @@ from PySide6.QtCore import Signal
 from PySide6.QtWidgets import QHBoxLayout, QPushButton, QVBoxLayout, QWidget
 
 from src.io.map_renderer import compute_display_contrast_bounds, downsample_max_for_display
-from src.models import ScatterSpot, SpotStatus, StitchedMap
+from src.models import RegisteredPoint, ScatterSpot, SpotStatus, StitchedMap
 
 
 class MapCanvas(QWidget):
@@ -33,6 +33,7 @@ class MapCanvas(QWidget):
         super().__init__(parent)
         self._stitched_map: Optional[StitchedMap] = None
         self._spots: list[ScatterSpot] = []
+        self._registered_points: list[RegisteredPoint] = []
         self._stage_xy: tuple[float, float] = (0.0, 0.0)
         self._selected_spot_id: Optional[int] = None
         self._single_photon_count: int = 0
@@ -43,15 +44,18 @@ class MapCanvas(QWidget):
         self._cand_scatter: Any = None
         self._sp_ring_scatter: Any = None
         self._sp_cross_scatter: Any = None
+        self._reg_star_scatter: Any = None
         self._sp_annotations: list[Any] = []
         self._sp_label_sig: tuple[tuple[str, float, float], ...] = ()
+        self._reg_annotations: list[Any] = []
+        self._reg_label_sig: tuple[tuple[str, float, float], ...] = ()
         self._stage_vline: Any = None
         self._stage_hline: Any = None
         self._stage_marker: Any = None
         self._selected_ring: Any = None
         self._title_obj: Any = None
         self._legend: Any = None
-        self._legend_sig: tuple[bool, bool, bool] = (False, False, False)
+        self._legend_sig: tuple[bool, bool, bool, bool] = (False, False, False, False)
         self._bg_bbox: Any = None
         self._blit_size: Optional[tuple[int, int]] = None
         self._in_blit: bool = False
@@ -186,6 +190,15 @@ class MapCanvas(QWidget):
             return
         self.redraw()
 
+    def set_registered_points(self, points: Sequence[RegisteredPoint]) -> None:
+        self._registered_points = list(points)
+        if self._axes_ready:
+            self._update_spot_artists()
+            self._bg_bbox = None
+            self.canvas.draw_idle()
+            return
+        self.redraw()
+
     def update_stage_position(self, x_um: float, y_um: float) -> None:
         self._stage_xy = (float(x_um), float(y_um))
         if (
@@ -271,10 +284,16 @@ class MapCanvas(QWidget):
         self._sp_cross_scatter = ax.scatter(
             empty[:, 0], empty[:, 1], s=115, marker="+", c=self.RED_MARKER, linewidths=1.8, zorder=7,
         )
+        self._reg_star_scatter = ax.scatter(
+            empty[:, 0], empty[:, 1], s=150, marker="*", facecolors="#fbbf24", edgecolors="#78350f",
+            linewidths=1.0, label="Registered Point", zorder=7,
+        )
         self._sp_annotations = []
         self._sp_label_sig = ()
+        self._reg_annotations = []
+        self._reg_label_sig = ()
         self._legend = None
-        self._legend_sig = (False, False, False)
+        self._legend_sig = (False, False, False, False)
 
         self._selected_ring = ax.scatter(
             [0.0], [0.0], s=340, facecolors="none", edgecolors=self.SELECT_GOLD,
@@ -336,6 +355,32 @@ class MapCanvas(QWidget):
         self._set_scatter_xy(self._sp_ring_scatter, sp_xs, sp_ys)
         self._set_scatter_xy(self._sp_cross_scatter, sp_xs, sp_ys)
 
+        reg_xs = [float(p.x_um) for p in self._registered_points]
+        reg_ys = [float(p.y_um) for p in self._registered_points]
+        reg_labels = [str(p.label or f"P{p.point_id}") for p in self._registered_points]
+        if self._reg_star_scatter is not None:
+            self._set_scatter_xy(self._reg_star_scatter, reg_xs, reg_ys)
+
+        reg_sig = tuple(zip(reg_labels, reg_xs, reg_ys))
+        if reg_sig != self._reg_label_sig:
+            for ann in self._reg_annotations:
+                ann.remove()
+            self._reg_annotations = []
+            for lbl, rx, ry in reg_sig:
+                ann = self.ax.annotate(
+                    f"★ {lbl}",
+                    xy=(rx, ry),
+                    xytext=(7, -12),
+                    textcoords="offset points",
+                    color="#fef3c7",
+                    fontsize=8.0,
+                    fontweight="bold",
+                    bbox={"boxstyle": "round,pad=0.2", "facecolor": "#78350f", "edgecolor": "#f59e0b", "alpha": 0.9, "linewidth": 0.8},
+                    zorder=8,
+                )
+                self._reg_annotations.append(ann)
+            self._reg_label_sig = reg_sig
+
         sig = tuple(zip(sp_labels, sp_xs, sp_ys))
         if sig != self._sp_label_sig:
             for ann in self._sp_annotations:
@@ -363,20 +408,22 @@ class MapCanvas(QWidget):
         else:
             self._selected_ring.set_visible(False)
 
+        reg_suffix = f" / {len(self._registered_points)} Saved Points" if self._registered_points else ""
         self._title_obj.set_text(
-            f"Stitched Scatter Map — {len(self._spots)} Spots ({self._single_photon_count} Single-Photon)"
+            f"Stitched Scatter Map — {len(self._spots)} Spots ({self._single_photon_count} Single-Photon){reg_suffix}"
         )
 
-        leg_sig = (bool(other_xs), bool(cand_xs), bool(sp_xs))
+        leg_sig = (bool(other_xs), bool(cand_xs), bool(sp_xs), bool(reg_xs))
         if leg_sig != self._legend_sig or self._legend is None:
             handles = [
                 h for h, show in (
                     (self._other_scatter, bool(other_xs)),
                     (self._cand_scatter, bool(cand_xs)),
                     (self._sp_ring_scatter, bool(sp_xs)),
+                    (self._reg_star_scatter, bool(reg_xs)),
                     (self._stage_marker, True),
                 )
-                if show
+                if show and h is not None
             ]
             labels = [h.get_label() for h in handles]
             if self._legend is not None:
@@ -433,8 +480,10 @@ class MapCanvas(QWidget):
         stx, sty = self._stage_xy
 
         if not has_image:
-            all_x = [stx] + sp_xs + cand_xs + other_xs
-            all_y = [sty] + sp_ys + cand_ys + other_ys
+            reg_xs = [float(p.x_um) for p in self._registered_points]
+            reg_ys = [float(p.y_um) for p in self._registered_points]
+            all_x = [stx] + sp_xs + cand_xs + other_xs + reg_xs
+            all_y = [sty] + sp_ys + cand_ys + other_ys + reg_ys
             xmin, xmax = min(all_x), max(all_x)
             ymin, ymax = min(all_y), max(all_y)
             pad_x = max((xmax - xmin) * 0.15, 20.0)

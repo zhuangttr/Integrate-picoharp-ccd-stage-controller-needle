@@ -110,6 +110,16 @@ class CounterConfig:
 
 
 @dataclass
+class MobileRemoteConfig:
+    enabled: bool = True
+    port: int = 8765
+    auto_start: bool = False
+    ble_enabled: bool = True
+    token: str = ""  # Empty = auto-generate per session
+    points_file: str = "registered_points.json"
+
+
+@dataclass
 class ScanAndAlignConfig:
     # Step 1: Dispense grid
     enable_dispense_step: bool = True
@@ -163,6 +173,7 @@ class AppConfig:
     camera: CameraConfig = field(default_factory=CameraConfig)
     picoharp: PicoHarpConfig = field(default_factory=PicoHarpConfig)
     counter: CounterConfig = field(default_factory=CounterConfig)
+    mobile: MobileRemoteConfig = field(default_factory=MobileRemoteConfig)
     workflow: ScanAndAlignConfig = field(default_factory=ScanAndAlignConfig)
     calibration: CalibrationModel = field(default_factory=CalibrationModel)
     output_root: str = "sessions"
@@ -174,6 +185,7 @@ class AppConfig:
             "camera": asdict(self.camera),
             "picoharp": asdict(self.picoharp),
             "counter": asdict(self.counter),
+            "mobile": asdict(self.mobile),
             "workflow": asdict(self.workflow),
             "calibration": self.calibration.to_dict(),
             "output_root": self.output_root,
@@ -191,6 +203,7 @@ class AppConfig:
             camera=_build_dataclass(CameraConfig, data.get("camera"), "camera"),
             picoharp=_build_dataclass(PicoHarpConfig, data.get("picoharp"), "picoharp"),
             counter=_build_dataclass(CounterConfig, data.get("counter"), "counter"),
+            mobile=_build_dataclass(MobileRemoteConfig, data.get("mobile"), "mobile"),
             workflow=_build_dataclass(ScanAndAlignConfig, data.get("workflow"), "workflow"),
             calibration=CalibrationModel.from_dict({} if raw_cal is None else raw_cal),
             output_root="sessions" if raw_out is None else str(raw_out),
@@ -259,6 +272,10 @@ class AppConfig:
             ct.trigger_mode = 0
         if int(ct.num_gates) < 1:
             ct.num_gates = 2
+
+        mb = self.mobile
+        if not (0 <= int(mb.port) <= 65535):
+            mb.port = 8765
 
         wf = self.workflow
         for name in ("screen_chunk_s", "screen_max_s", "cal_step_um", "align_search_radius_um", "align_coarse_step_um", "align_fine_step_um"):

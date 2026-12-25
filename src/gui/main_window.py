@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Optional
 
 import numpy as np
-from PySide6.QtCore import QThread, QTimer, Qt, Signal
+from PySide6.QtCore import QObject, QThread, QTimer, Qt, Signal
 from PySide6.QtWidgets import (
     QFileDialog,
     QFrame,
@@ -36,12 +36,16 @@ from src.gui.control_panels import ControlPanel
 from src.gui.counter_panel import CounterPanel
 from src.gui.g2_canvas import G2Canvas
 from src.gui.map_canvas import MapCanvas
+from src.gui.mobile_panel import MobileRemotePanel
 from src.gui.picoquant_panel import PicoQuantPanel
 from src.io.session_store import SessionStore
+from src.mobile.hub_controller import NativeMobileHubBridge
+from src.mobile.points_store import RegisteredPointStore
 from src.models import (
     CameraFrame,
     EmergencyStopError,
     G2Result,
+    RegisteredPoint,
     ScatterSpot,
     SpotStatus,
     StitchedMap,
@@ -402,6 +406,13 @@ class AutoCalibrateWorker(QThread):
             self.error_signal.emit(str(exc))
 
 
+class _MobileSignalRelay(QObject):
+    """Thread-safe Qt signal relay bridging StageBtHub stdout reader thread to MainWindow."""
+
+    command_received = Signal(str, object)
+    status_received = Signal(object)
+
+
 class CounterSingleShotWorker(QThread):
     """Non-blocking single-gate measurement worker for Hamamatsu C8855-01."""
 
@@ -576,6 +587,23 @@ class MainWindow(QMainWindow):
         self._last_ch1_cps: float = 0.0
         self._last_flush_warning: Optional[str] = None
 
+        # Mobile remote hub (Native x64 BLE GATT + WebSocket) & registered points store
+        points_path: Optional[Path] = (
+            (self._config_path.parent / self.config.mobile.points_file)
+            if self._config_path is not None
+            else None
+        )
+        self.point_store = RegisteredPointStore(points_path)
+        self._mobile_relay = _MobileSignalRelay(self)
+        self._mobile_relay.command_received.connect(self._on_mobile_command, Qt.QueuedConnection)
+        self._mobile_relay.status_received.connect(self._on_mobile_status, Qt.QueuedConnection)
+        self._mobile_hub: Optional[NativeMobileHubBridge] = None
+        self._stage_trail: list[tuple[float, float]] = [(0.0, 0.0)]
+        self._map_version: int = 0
+        self._cam_version: int = 0
+        self._last_mobile_cam_push: float = 0.0
+        self._last_mobile_cps_push: float = 0.0
+
         # Layout: Top Stepper Bar + Main Horizontal Splitter
         central = QWidget()
         self.setCentralWidget(central)
@@ -613,10 +641,12 @@ class MainWindow(QMainWindow):
         self.camera_preview.set_laser_center(self.config.calibration.laser_center_px)
         self.picoquant_panel = PicoQuantPanel(self.config.picoharp)
         self.counter_panel = CounterPanel(self.config.counter)
+        self.mobile_panel = MobileRemotePanel(self.config.mobile)
         self.view_tabs.addTab(map_tab, "🗺 広域散乱マップ")
         self.view_tabs.addTab(self.camera_preview, "📷 カメラ生画像 / 処理中")
         self.view_tabs.addTab(self.picoquant_panel, "📊 PicoQuant 相関・寿命")
         self.view_tabs.addTab(self.counter_panel, "⚡ C8855-01 カウンタ")
+        self.view_tabs.addTab(self.mobile_panel, "📱 スマホ操作")
 
         g2_hint = QLabel("リアルタイム二次相関関数 g(2)(τ)（赤破線より下で単一光子候補）")
         g2_hint.setStyleSheet("color: #8b949e; font-size: 11px; padding-left: 4px;")
@@ -701,6 +731,20 @@ class MainWindow(QMainWindow):
         self.counter_panel.pmt_power_toggled.connect(self._on_counter_pmt_toggled)
         self.counter_panel.dark_cps_changed.connect(self._on_counter_dark_changed)
         self.counter_panel.peak_reset_requested.connect(self._on_counter_peak_reset)
+        self.mobile_panel.start_hub_requested.connect(self._start_mobile_hub)
+        self.mobile_panel.stop_hub_requested.connect(self._stop_mobile_hub)
+        self.mobile_panel.register_current_requested.connect(
+            lambda lbl, note: self._register_point(None, None, lbl, note, source="pc")
+        )
+        self.mobile_panel.move_to_point_requested.connect(self._move_to_registered_point)
+        self.mobile_panel.promote_point_requested.connect(self._promote_registered_point_to_spot)
+        self.mobile_panel.delete_point_requested.connect(self._delete_registered_point)
+        self.mobile_panel.export_points_csv_requested.connect(self._export_registered_points_csv)
+
+        # Sync any loaded registered points to PC map & mobile panel immediately
+        self._sync_registered_points_ui()
+        if self.config.mobile.enabled and self.config.mobile.auto_start:
+            QTimer.singleShot(300, lambda: self._start_mobile_hub(self.config.mobile.port, self.config.mobile.ble_enabled))
 
     def _device_hw_signature(self, name: str) -> tuple:
         if name == "stage":
@@ -836,6 +880,7 @@ class MainWindow(QMainWindow):
                 bit_depth=getattr(frame, "bit_depth", None),
                 stage_xy=(sx, sy),
             )
+            self._push_mobile_camera_frame(frame.image, getattr(frame, "bit_depth", None), force=True)
             self.status_label.setText(
                 f"カメラ1枚撮影完了 (max={float(frame.image.max()):.0f}, med={float(np.median(frame.image[::4, ::4])):.1f})"
             )
@@ -1080,6 +1125,7 @@ class MainWindow(QMainWindow):
                 bit_depth=bit_depth if isinstance(bit_depth, int) else None,
                 stage_xy=self._cached_stage_xy(),
             )
+            self._push_mobile_camera_frame(image, bit_depth if isinstance(bit_depth, int) else None, force=False)
         except Exception as exc:
             logger.exception("Live frame render failed")
             self.status_label.setText(f"ライブ描画エラー: {exc}")
@@ -1599,6 +1645,7 @@ class MainWindow(QMainWindow):
         if self._counter_single_worker is not None and self._counter_single_worker.isRunning():
             self._counter_single_worker.stop_event.set()
         self.status_label.setText("E-STOP TRIGGERED — 緊急停止しました（安全確認後に「停止解除」を押してください）")
+        self._push_mobile_state()
 
     def reset_estop(self, silent: bool = False) -> None:
         if self._is_motion_busy():
@@ -1622,6 +1669,7 @@ class MainWindow(QMainWindow):
         self.stepper_bar.set_phase(WorkflowPhase.IDLE)
         if not silent:
             self.status_label.setText("E-STOP 解除完了 — 再実行・ステージ移動が可能です。")
+        self._push_mobile_state()
 
     def _on_progress(self, prog: WorkflowProgress) -> None:
         self._last_ch0_cps = prog.ch0_cps
@@ -1635,6 +1683,8 @@ class MainWindow(QMainWindow):
             prog.stage_x_um, prog.stage_y_um, prog.ch0_cps, prog.ch1_cps, prog.single_photon_count
         )
         self.status_label.setText(f"[{prog.phase.value}] {prog.message}")
+        self._record_trail_point(prog.stage_x_um, prog.stage_y_um)
+        self._push_mobile_state()
 
     def _on_frame_captured(self, image: object, label: str) -> None:
         try:
@@ -1658,6 +1708,10 @@ class MainWindow(QMainWindow):
         # Never send synchronous q: from GUI slot; read cached stage position only
         sx, sy = self._cached_stage_xy()
         self.stepper_bar.update_telemetry(sx, sy, self._last_ch0_cps, self._last_ch1_cps, sp_cnt)
+        if is_new_map and self._mobile_hub is not None and self._mobile_hub.is_running:
+            if self._mobile_hub.update_map_image(self._current_map):
+                self._map_version += 1
+        self._push_mobile_state()
 
     def _on_g2_updated(self, _spot: ScatterSpot, g2: G2Result) -> None:
         self.g2_canvas.update_g2(g2)
@@ -1818,6 +1872,8 @@ class MainWindow(QMainWindow):
         sp_cnt = sum(1 for s in self._current_spots if s.status == SpotStatus.SINGLE_PHOTON)
         self.stepper_bar.update_telemetry(x_um, y_um, self._last_ch0_cps, self._last_ch1_cps, sp_cnt)
         self.status_label.setText(f"{desc} — 現在位置: ({x_um:.2f}, {y_um:.2f}) µm")
+        self._record_trail_point(x_um, y_um)
+        self._push_mobile_state()
 
     def _on_manual_stage_move_error(self, msg: str) -> None:
         self.control_panel.set_busy(False)
@@ -2320,14 +2376,343 @@ class MainWindow(QMainWindow):
             sx, sy = self._cached_stage_xy()
             sp_cnt = sum(1 for s in self._current_spots if s.status == SpotStatus.SINGLE_PHOTON)
             self.stepper_bar.update_telemetry(sx, sy, snap.latest_net_cps, 0.0, sp_cnt)
+            now = time.monotonic()
+            if (now - self._last_mobile_cps_push) >= 0.2:
+                self._last_mobile_cps_push = now
+                self._push_mobile_state()
         if not snap.running:
             self._counter_timer.stop()
+
+    # ------------------------------------------------------------------
+    # Native Mobile Remote Hub (BLE GATT + WebSocket) & Registered Points
+    # ------------------------------------------------------------------
+    def _project_root(self) -> Path:
+        return Path(__file__).resolve().parents[2]
+
+    def _start_mobile_hub(self, port: int, ble_enabled: bool) -> None:
+        try:
+            if self._mobile_hub is not None and self._mobile_hub.is_running:
+                return
+            self.config.mobile.port = int(port)
+            self.config.mobile.ble_enabled = bool(ble_enabled)
+            self._mobile_hub = NativeMobileHubBridge(
+                project_root=self._project_root(),
+                on_command=lambda src, payload: self._mobile_relay.command_received.emit(src, payload),
+                on_status=lambda st: self._mobile_relay.status_received.emit(st),
+            )
+            st = self._mobile_hub.start(
+                port=int(port),
+                token=self.config.mobile.token,
+                ble_enabled=bool(ble_enabled),
+            )
+            self.mobile_panel.update_hub_status(st)
+            if self._current_map is not None and self._mobile_hub.update_map_image(self._current_map):
+                self._map_version += 1
+            if self.camera_preview.last_raw_frame is not None:
+                self._push_mobile_camera_frame(
+                    self.camera_preview.last_raw_frame,
+                    self.camera_preview._last_bit_depth,
+                    force=True,
+                )
+            self._push_mobile_state()
+            self.status_label.setText(
+                f"📱 スマホ操作ハブ起動完了 (Native x64 Port {st['port']} / BLE: {st['ble_state']})"
+            )
+        except Exception as exc:
+            logger.exception("Failed starting mobile hub")
+            QMessageBox.warning(self, "スマホ操作ハブ起動エラー", str(exc))
+
+    def _stop_mobile_hub(self) -> None:
+        if self._mobile_hub is not None:
+            try:
+                self._mobile_hub.stop()
+            except Exception:
+                logger.exception("Failed stopping mobile hub")
+            self.mobile_panel.update_hub_status(self._mobile_hub.status_dict())
+            self.status_label.setText("📱 スマホ操作ハブを停止しました。")
+
+    def _on_mobile_status(self, st: object) -> None:
+        if isinstance(st, dict) and hasattr(self, "mobile_panel"):
+            self.mobile_panel.update_hub_status(st)
+
+    def _record_trail_point(self, x_um: float, y_um: float) -> None:
+        pt = (round(float(x_um), 3), round(float(y_um), 3))
+        if not self._stage_trail or (
+            abs(self._stage_trail[-1][0] - pt[0]) > 1e-4 or abs(self._stage_trail[-1][1] - pt[1]) > 1e-4
+        ):
+            self._stage_trail.append(pt)
+            if len(self._stage_trail) > 500:
+                self._stage_trail = self._stage_trail[-500:]
+
+    def _push_mobile_camera_frame(self, raw_image: object, bit_depth: Optional[int], force: bool = False) -> None:
+        if self._mobile_hub is None or not self._mobile_hub.is_running:
+            return
+        now = time.monotonic()
+        if not force and (now - self._last_mobile_cam_push) < 0.5:
+            return
+        self._last_mobile_cam_push = now
+        if self._mobile_hub.update_camera_frame(raw_image, bit_depth=bit_depth):  # type: ignore[arg-type]
+            self._cam_version += 1
+            self._push_mobile_state()
+
+    def _build_mobile_state_snapshot(self) -> dict:
+        sx, sy = self._cached_stage_xy()
+        st_connected = bool(self.stage is not None and self.stage.is_connected)
+        needle_retracted = True
+        if self.config.dispenser.enabled and self.dispenser is not None and self.dispenser.is_connected:
+            needle_retracted = bool(self.dispenser.needle_retracted)
+        has_map = bool(self._current_map is not None and self._current_map.image.size > 0)
+        map_info = {
+            "has_image": has_map,
+            "version": self._map_version,
+            "x_min": float(self._current_map.x_min_um) if has_map else -500.0,
+            "x_max": float(self._current_map.x_max_um) if has_map else 500.0,
+            "y_min": float(self._current_map.y_min_um) if has_map else -500.0,
+            "y_max": float(self._current_map.y_max_um) if has_map else 500.0,
+        }
+        spots_list = [
+            {
+                "spot_id": int(s.spot_id),
+                "x_um": round(float(s.best_x_um), 3),
+                "y_um": round(float(s.best_y_um), 3),
+                "status": s.status.value,
+                "g2_zero": (round(float(s.g2_result.g2_zero), 3) if s.g2_result is not None else None),
+            }
+            for s in self._current_spots
+        ]
+        counter_cps = 0.0
+        counter_conn = False
+        counter_run = False
+        if self.counter is not None and self.counter.is_connected:
+            csnap = self.counter.get_snapshot(max_points=1)
+            counter_cps = float(csnap.latest_net_cps)
+            counter_conn = True
+            counter_run = bool(csnap.running)
+        elif self._last_ch0_cps > 0.0 or self._last_ch1_cps > 0.0:
+            counter_cps = float(self._last_ch0_cps + self._last_ch1_cps)
+
+        return {
+            "stage": {
+                "x_um": round(float(sx), 3),
+                "y_um": round(float(sy), 3),
+                "connected": st_connected,
+                "simulation": bool(self.config.stage.simulation),
+                "limits": {
+                    "x_min": float(self.config.stage.x_min_um),
+                    "x_max": float(self.config.stage.x_max_um),
+                    "y_min": float(self.config.stage.y_min_um),
+                    "y_max": float(self.config.stage.y_max_um),
+                },
+            },
+            "busy": bool(self._is_motion_busy()),
+            "estop_latched": bool(self._estop_latched),
+            "needle_retracted": needle_retracted,
+            "status_text": self.status_label.text() if hasattr(self, "status_label") else "",
+            "trail": [[p[0], p[1]] for p in self._stage_trail],
+            "map": map_info,
+            "spots": spots_list,
+            "points": [p.to_dict() for p in self.point_store.list_points()],
+            "camera": {
+                "has_frame": bool(self.camera_preview.last_raw_frame is not None),
+                "version": self._cam_version,
+            },
+            "counter": {
+                "connected": counter_conn,
+                "running": counter_run,
+                "net_cps": round(counter_cps, 1),
+            },
+        }
+
+    def _push_mobile_state(self) -> None:
+        if self._mobile_hub is not None and self._mobile_hub.is_running:
+            try:
+                self._mobile_hub.push_state(self._build_mobile_state_snapshot())
+            except Exception:
+                logger.exception("Failed pushing mobile state")
+
+    def _sync_registered_points_ui(self) -> None:
+        pts = self.point_store.list_points()
+        if hasattr(self, "mobile_panel"):
+            self.mobile_panel.update_points(pts)
+        if hasattr(self, "map_canvas"):
+            self.map_canvas.set_registered_points(pts)
+        self._push_mobile_state()
+
+    def _register_point(
+        self,
+        x_um: Optional[float],
+        y_um: Optional[float],
+        label: str = "",
+        note: str = "",
+        source: str = "mobile",
+    ) -> RegisteredPoint:
+        if x_um is None or y_um is None:
+            sx, sy = self._cached_stage_xy()
+            rx, ry = sx, sy
+        else:
+            rx, ry = float(x_um), float(y_um)
+        pt = self.point_store.add(rx, ry, label=label, note=note, source=source)
+        self._sync_registered_points_ui()
+        src_lbl = "スマホ" if source == "mobile" else "PC"
+        self.status_label.setText(
+            f"📍 地点登録 ({src_lbl}): {pt.label} ({pt.x_um:.2f}, {pt.y_um:.2f}) µm"
+        )
+        return pt
+
+    def _move_to_registered_point(self, point_id: int, from_mobile: bool = False) -> None:
+        pt = self.point_store.get(point_id)
+        if pt is None:
+            return
+        self.control_panel.stage_jog_panel.sync_target_inputs(pt.x_um, pt.y_um)
+        if from_mobile:
+            self._start_mobile_stage_move("abs", pt.x_um, pt.y_um)
+        else:
+            self._start_manual_stage_move("abs", pt.x_um, pt.y_um)
+
+    def _delete_registered_point(self, point_id: int) -> None:
+        if self.point_store.delete(point_id):
+            self._sync_registered_points_ui()
+            self.status_label.setText(f"登録地点 #{point_id} を削除しました。")
+
+    def _promote_registered_point_to_spot(self, point_id: int) -> None:
+        pt = self.point_store.get(point_id)
+        if pt is None:
+            return
+        next_sid = max((s.spot_id for s in self._current_spots), default=0) + 1
+        px_x, px_y = (0.0, 0.0)
+        if self._current_map is not None:
+            try:
+                px_x, px_y = self._current_map.stage_to_map_px(pt.x_um, pt.y_um)
+            except Exception:
+                px_x, px_y = (0.0, 0.0)
+        sp = ScatterSpot(
+            spot_id=next_sid,
+            stage_x_um=pt.x_um,
+            stage_y_um=pt.y_um,
+            map_px_x=px_x,
+            map_px_y=px_y,
+            scatter_intensity=100.0,
+            fwhm_um=0.8,
+            notes=f"登録地点 {pt.label}: {pt.note}".strip(": "),
+        )
+        self._current_spots.append(sp)
+        self.map_canvas.set_spots(self._current_spots)
+        self.control_panel.update_spots(self._current_spots, reset_selection=False)
+        self._push_mobile_state()
+        self.status_label.setText(f"⭐ 登録地点「{pt.label}」を輝点測定候補 #{sp.spot_id} に追加しました。")
+
+    def _export_registered_points_csv(self) -> None:
+        pts = self.point_store.list_points()
+        if not pts:
+            QMessageBox.information(self, "登録地点なし", "保存できる登録地点がありません。")
+            return
+        path_str, _ = QFileDialog.getSaveFileName(self, "登録地点 CSV を保存", "registered_points.csv", "CSV (*.csv)")
+        if path_str:
+            self.point_store.export_csv(Path(path_str))
+            self.status_label.setText(f"登録地点 ({len(pts)} 件) を保存しました: {path_str}")
+
+    def _start_mobile_stage_move(self, mode: str, x_um: float = 0.0, y_um: float = 0.0) -> None:
+        """Non-blocking stage move invoked from smartphone (no blocking PC modals)."""
+        if self._is_motion_busy():
+            return
+        if mode != "query" and self._estop_latched:
+            self.status_label.setText("スマホ操作拒否: E-STOP ラッチ中のため移動できません。")
+            self._push_mobile_state()
+            return
+        try:
+            self._ensure_hardware(require={"stage", "dispenser"}, new_session=False)
+            assert self.stage is not None
+            disp = self.dispenser if (self.config.dispenser.enabled and self.dispenser is not None) else None
+            if (
+                mode != "query"
+                and disp is not None
+                and disp.is_connected
+                and not disp.needle_retracted
+                and not getattr(disp.config, "simulation", True)
+            ):
+                self.status_label.setText(
+                    "スマホ移動ブロック: SC-210 ニードルが退避されていません。PC 側で ORG 退避してください。"
+                )
+                self._push_mobile_state()
+                return
+            if mode != "query":
+                self.stage.reset_stop()
+                if disp is not None and hasattr(disp, "reset_stop"):
+                    disp.reset_stop()
+        except Exception as exc:
+            logger.warning("Mobile stage connect failed: %s", exc)
+            self.status_label.setText(f"スマホ操作エラー: {exc}")
+            self._push_mobile_state()
+            return
+
+        self.control_panel.set_busy(True)
+        self.camera_preview.set_controls_busy(True)
+        self._move_worker = StageMoveWorker(self.stage, mode, x_um=x_um, y_um=y_um, dispenser=disp)
+        self._move_worker.finished_signal.connect(self._on_manual_stage_move_finished)
+        self._move_worker.error_signal.connect(self._on_manual_stage_move_error)
+        self._move_worker.start()
+        self._push_mobile_state()
+
+    def _on_mobile_command(self, source: str, payload: object) -> None:
+        if self._closing or not isinstance(payload, dict):
+            return
+        op = str(payload.get("op", "") or "").strip().lower()
+        if op == "estop":
+            self.trigger_estop()
+            return
+        if op == "estop_reset":
+            self.reset_estop(silent=True)
+            return
+        if op == "jog":
+            dx = float(payload.get("dx_um", 0.0))
+            dy = float(payload.get("dy_um", 0.0))
+            if np.isfinite(dx) and np.isfinite(dy) and (abs(dx) > 0.0 or abs(dy) > 0.0):
+                self._start_mobile_stage_move("rel", dx, dy)
+        elif op == "move_abs":
+            tx = float(payload.get("x_um", 0.0))
+            ty = float(payload.get("y_um", 0.0))
+            if np.isfinite(tx) and np.isfinite(ty):
+                self._start_mobile_stage_move("abs", tx, ty)
+        elif op == "refresh":
+            self._start_mobile_stage_move("query")
+        elif op == "add_point":
+            use_cur = bool(payload.get("use_current", False))
+            lbl = str(payload.get("label", "") or "")
+            note = str(payload.get("note", "") or "")
+            if use_cur:
+                self._register_point(None, None, lbl, note, source="mobile")
+            else:
+                px = float(payload.get("x_um", 0.0))
+                py = float(payload.get("y_um", 0.0))
+                if np.isfinite(px) and np.isfinite(py):
+                    self._register_point(px, py, lbl, note, source="mobile")
+        elif op == "update_point":
+            pid = int(payload.get("point_id", 0))
+            self.point_store.update(
+                pid,
+                label=payload.get("label"),
+                note=payload.get("note"),
+            )
+            self._sync_registered_points_ui()
+        elif op == "delete_point":
+            self._delete_registered_point(int(payload.get("point_id", 0)))
+        elif op == "move_point":
+            self._move_to_registered_point(int(payload.get("point_id", 0)), from_mobile=True)
+        elif op == "point_to_spot":
+            self._promote_registered_point_to_spot(int(payload.get("point_id", 0)))
+        elif op == "snap_camera":
+            self._capture_single_preview()
+        elif op == "clear_trail":
+            sx, sy = self._cached_stage_xy()
+            self._stage_trail = [(round(sx, 3), round(sy, 3))]
+            self._push_mobile_state()
 
     def closeEvent(self, event) -> None:  # type: ignore[override]
         self._closing = True
         self._stop_live_preview()
         self._stop_picoquant_live()
         self._stop_counter_stream()
+        self._stop_mobile_hub()
         if not self._estop_latched:
             self.trigger_estop()
 

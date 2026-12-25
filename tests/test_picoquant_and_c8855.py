@@ -236,9 +236,10 @@ def test_gui_integrated_picoquant_and_c8855_tabs(tmp_path: Path) -> None:
 
     win = MainWindow(config=cfg)
     try:
-        assert win.view_tabs.count() == 4
+        assert win.view_tabs.count() == 5
         assert "PicoQuant" in win.view_tabs.tabText(2)
         assert "C8855" in win.view_tabs.tabText(3)
+        assert "スマホ" in win.view_tabs.tabText(4)
 
         # Offline .ptu load in PicoQuantPanel
         rng = np.random.default_rng(9)

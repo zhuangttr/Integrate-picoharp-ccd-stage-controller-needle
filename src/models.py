@@ -302,6 +302,42 @@ class ScatterSpot:
 
 
 @dataclass
+class RegisteredPoint:
+    """User-registered XY stage coordinate point (synced between mobile remote and PC GUI)."""
+
+    point_id: int
+    label: str
+    x_um: float
+    y_um: float
+    note: str = ""
+    source: str = "mobile"  # "mobile" | "pc"
+    created_at: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "point_id": int(self.point_id),
+            "label": str(self.label),
+            "x_um": round(float(self.x_um), 4),
+            "y_um": round(float(self.y_um), 4),
+            "note": str(self.note),
+            "source": str(self.source),
+            "created_at": str(self.created_at),
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "RegisteredPoint":
+        return cls(
+            point_id=int(data.get("point_id", 1)),
+            label=str(data.get("label", "") or f"P{int(data.get('point_id', 1))}"),
+            x_um=float(data.get("x_um", 0.0)),
+            y_um=float(data.get("y_um", 0.0)),
+            note=str(data.get("note", "") or ""),
+            source=str(data.get("source", "mobile") or "mobile"),
+            created_at=str(data.get("created_at", "") or ""),
+        )
+
+
+@dataclass
 class WorkflowProgress:
     phase: WorkflowPhase
     message: str

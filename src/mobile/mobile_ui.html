@@ -1,0 +1,1165 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
+<meta name="apple-mobile-web-app-capable" content="yes" />
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+<title>FC-401 スマホステージ操作 & マッピング</title>
+<style>
+  :root {
+    --bg: #0b0f14;
+    --card: #151b23;
+    --card2: #1c2430;
+    --border: #2c3646;
+    --text: #e6edf3;
+    --muted: #8b949e;
+    --green: #22c55e;
+    --blue: #38bdf8;
+    --gold: #f59e0b;
+    --red: #ef4444;
+    --red-dark: #991b1b;
+  }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body {
+    margin: 0; padding: 0; width: 100%; height: 100%;
+    background: var(--bg); color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Hiragino Sans", "Meiryo", "Segoe UI", sans-serif;
+    overflow: hidden;
+    overscroll-behavior: none;
+    user-select: none; -webkit-user-select: none;
+  }
+  .app {
+    display: flex; flex-direction: column;
+    height: 100dvh; max-width: 720px; margin: 0 auto;
+    padding: env(safe-area-inset-top) 6px env(safe-area-inset-bottom) 6px;
+    gap: 6px;
+  }
+  .topbar {
+    display: flex; align-items: center; gap: 6px;
+    background: var(--card); border: 1px solid var(--border);
+    border-radius: 10px; padding: 6px 8px; flex-shrink: 0;
+  }
+  .coords-box { flex: 1; min-width: 0; }
+  .coords-main {
+    font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+    font-size: 16px; font-weight: 800; color: var(--green);
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .coords-sub {
+    display: flex; align-items: center; gap: 6px; margin-top: 2px;
+    font-size: 11px; color: var(--muted); flex-wrap: wrap;
+  }
+  .pill {
+    display: inline-flex; align-items: center; gap: 3px;
+    padding: 1px 6px; border-radius: 999px; font-size: 10px; font-weight: 700;
+    background: #1e293b; border: 1px solid #334155; color: #cbd5e1;
+  }
+  .pill.ok { background: #052e16; border-color: #16a34a; color: #86efac; }
+  .pill.ble { background: #0c2d6b; border-color: #38bdf8; color: #7dd3fc; }
+  .pill.busy { background: #422006; border-color: #f59e0b; color: #fde68a; }
+  .pill.err { background: #450a0a; border-color: #ef4444; color: #fecaca; }
+  .btn-estop {
+    background: var(--red); color: #fff; border: 2px solid #fca5a5;
+    border-radius: 10px; font-weight: 900; font-size: 13px;
+    padding: 10px 12px; flex-shrink: 0; cursor: pointer;
+    box-shadow: 0 0 12px rgba(239, 68, 68, 0.35);
+  }
+  .btn-estop:active { transform: scale(0.96); background: #dc2626; }
+  .btn-ble {
+    background: #0c2d6b; color: #7dd3fc; border: 1px solid #1d4ed8;
+    border-radius: 8px; font-size: 11px; font-weight: 700;
+    padding: 7px 8px; flex-shrink: 0; cursor: pointer;
+  }
+  .btn-ble.connected { background: #064e3b; color: #6ee7b7; border-color: #10b981; }
+  .estop-banner {
+    display: none; align-items: center; justify-content: space-between; gap: 8px;
+    background: #450a0a; border: 1px solid var(--red); border-radius: 8px;
+    padding: 6px 10px; font-size: 12px; font-weight: 700; color: #fecaca; flex-shrink: 0;
+  }
+  .estop-banner.show { display: flex; }
+  .btn-reset {
+    background: #b45309; color: #fff; border: 1px solid #f59e0b;
+    border-radius: 6px; padding: 5px 10px; font-size: 12px; font-weight: 700; cursor: pointer;
+  }
+  .map-wrap {
+    position: relative; flex: 1 1 46%; min-height: 170px;
+    background: #06090e; border: 1px solid var(--border);
+    border-radius: 10px; overflow: hidden;
+  }
+  #mapCanvas {
+    width: 100%; height: 100%; display: block; touch-action: none;
+  }
+  #camView {
+    display: none; width: 100%; height: 100%; object-fit: contain; background: #000;
+  }
+  .map-tools {
+    position: absolute; top: 6px; right: 6px; display: flex; gap: 4px; flex-wrap: wrap; justify-content: flex-end;
+  }
+  .mbtn {
+    background: rgba(21, 27, 35, 0.88); color: var(--text);
+    border: 1px solid var(--border); border-radius: 7px;
+    padding: 5px 8px; font-size: 11px; font-weight: 700; cursor: pointer;
+    backdrop-filter: blur(4px);
+  }
+  .mbtn.active { background: #1d4ed8; border-color: #60a5fa; color: #fff; }
+  .mbtn:active { transform: scale(0.95); }
+  .pin-bar {
+    position: absolute; left: 6px; right: 6px; bottom: 6px;
+    display: none; align-items: center; gap: 6px;
+    background: rgba(21, 27, 35, 0.95); border: 1px solid var(--gold);
+    border-radius: 9px; padding: 6px 8px; backdrop-filter: blur(6px);
+  }
+  .pin-bar.show { display: flex; }
+  .pin-xy {
+    flex: 1; font-family: ui-monospace, Consolas, monospace;
+    font-size: 12px; font-weight: 700; color: #fde68a;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .pin-btn {
+    border: none; border-radius: 7px; padding: 7px 10px;
+    font-size: 12px; font-weight: 800; cursor: pointer; color: #fff;
+  }
+  .pin-btn.reg { background: #d97706; }
+  .pin-btn.go { background: #16a34a; }
+  .pin-btn.cls { background: #334155; padding: 7px 9px; }
+
+  .tabs {
+    display: grid; grid-template-columns: 1fr 1fr; gap: 6px; flex-shrink: 0;
+  }
+  .tab-btn {
+    background: var(--card); color: var(--muted);
+    border: 1px solid var(--border); border-radius: 9px;
+    padding: 8px; font-size: 13px; font-weight: 800; cursor: pointer;
+  }
+  .tab-btn.active {
+    background: #1f6feb; color: #fff; border-color: #58a6ff;
+  }
+  .panel {
+    display: none; flex: 0 0 auto;
+    background: var(--card); border: 1px solid var(--border);
+    border-radius: 10px; padding: 8px;
+  }
+  .panel.active { display: flex; flex-direction: column; gap: 7px; }
+  #panelPoints.active { flex: 1 1 44%; min-height: 210px; overflow: hidden; }
+
+  .step-row {
+    display: flex; gap: 4px; overflow-x: auto; padding-bottom: 2px;
+  }
+  .step-chip {
+    flex: 1 0 auto; background: var(--card2); color: var(--text);
+    border: 1px solid var(--border); border-radius: 7px;
+    padding: 7px 6px; font-size: 12px; font-weight: 700; cursor: pointer; text-align: center;
+  }
+  .step-chip.active { background: #1d4ed8; border-color: #60a5fa; color: #fff; }
+
+  .dpad {
+    display: grid; grid-template-columns: 1fr 1fr 1fr; grid-template-rows: 52px 52px 52px;
+    gap: 6px;
+  }
+  .jbtn {
+    background: #1d4ed8; color: #fff; border: 1px solid #60a5fa;
+    border-radius: 10px; font-size: 16px; font-weight: 900;
+    cursor: pointer; touch-action: manipulation;
+    display: flex; align-items: center; justify-content: center; gap: 4px;
+  }
+  .jbtn:active { transform: scale(0.95); background: #2563eb; }
+  .jbtn:disabled { opacity: 0.45; }
+  .jbtn.center {
+    background: #b45309; border-color: #f59e0b; font-size: 12px; flex-direction: column; line-height: 1.15;
+  }
+  .jbtn.sec {
+    background: var(--card2); border-color: var(--border); color: var(--text); font-size: 12px;
+  }
+
+  .abs-row {
+    display: flex; gap: 5px; align-items: center;
+  }
+  .inp {
+    background: #0d1117; color: var(--text); border: 1px solid var(--border);
+    border-radius: 7px; padding: 7px 8px; font-size: 13px; min-width: 0;
+    user-select: text; -webkit-user-select: text;
+  }
+  .abs-row .inp { width: 88px; flex: 1; font-family: ui-monospace, Consolas, monospace; }
+  .btn-go {
+    background: #16a34a; color: #fff; border: 1px solid #4ade80;
+    border-radius: 7px; padding: 7px 12px; font-size: 13px; font-weight: 800; cursor: pointer;
+  }
+
+  .reg-form {
+    display: flex; gap: 5px; flex-shrink: 0;
+  }
+  .reg-form .inp { flex: 1; }
+  .btn-reg-now {
+    background: #d97706; color: #fff; border: 1px solid #fbbf24;
+    border-radius: 8px; padding: 8px 11px; font-size: 12px; font-weight: 800;
+    cursor: pointer; white-space: nowrap;
+  }
+  .list-filter {
+    display: flex; gap: 6px; flex-shrink: 0;
+  }
+  .fchip {
+    flex: 1; background: var(--card2); color: var(--muted);
+    border: 1px solid var(--border); border-radius: 7px;
+    padding: 5px; font-size: 11px; font-weight: 700; cursor: pointer;
+  }
+  .fchip.active { background: #1e3a8a; color: #bfdbfe; border-color: #3b82f6; }
+  .pts-list {
+    flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 6px;
+    -webkit-overflow-scrolling: touch;
+  }
+  .pt-card {
+    background: var(--card2); border: 1px solid var(--border);
+    border-radius: 9px; padding: 8px; display: flex; align-items: center; gap: 8px;
+  }
+  .pt-card.sp { border-color: #ef4444; background: #261216; }
+  .pt-info { flex: 1; min-width: 0; }
+  .pt-title { font-size: 13px; font-weight: 800; color: #fff; }
+  .pt-xy { font-family: ui-monospace, Consolas, monospace; font-size: 11px; color: var(--blue); }
+  .pt-note { font-size: 11px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .pt-acts { display: flex; gap: 4px; flex-shrink: 0; }
+  .sbtn {
+    border: 1px solid var(--border); background: #21262d; color: var(--text);
+    border-radius: 7px; padding: 6px 8px; font-size: 12px; font-weight: 700; cursor: pointer;
+  }
+  .sbtn.go { background: #15803d; border-color: #4ade80; color: #fff; }
+  .sbtn.star { background: #92400e; border-color: #f59e0b; color: #fef3c7; }
+  .sbtn.del { background: #7f1d1d; border-color: #ef4444; color: #fecaca; }
+
+  .toast {
+    position: fixed; left: 50%; top: 68px; transform: translateX(-50%);
+    background: rgba(15, 23, 42, 0.95); color: #f8fafc;
+    border: 1px solid var(--blue); border-radius: 8px;
+    padding: 7px 14px; font-size: 12px; font-weight: 700;
+    z-index: 999; opacity: 0; pointer-events: none; transition: opacity 0.2s;
+    max-width: 92vw; text-align: center;
+  }
+  .toast.show { opacity: 1; }
+  .auth-modal {
+    position: fixed; inset: 0; background: rgba(0,0,0,0.85);
+    display: none; align-items: center; justify-content: center; z-index: 1000; padding: 16px;
+  }
+  .auth-modal.show { display: flex; }
+  .auth-card {
+    background: var(--card); border: 1px solid var(--border);
+    border-radius: 12px; padding: 16px; width: 100%; max-width: 340px;
+    display: flex; flex-direction: column; gap: 10px;
+  }
+</style>
+</head>
+<body>
+<div class="app">
+  <!-- Top telemetry & always-visible E-STOP -->
+  <div class="topbar">
+    <div class="coords-box">
+      <div class="coords-main" id="lblXY">X: +0.00 / Y: +0.00 µm</div>
+      <div class="coords-sub">
+        <span class="pill" id="pillConn">接続中...</span>
+        <span class="pill" id="pillState">待機中</span>
+        <span class="pill" id="pillCps" style="display:none;">0 cps</span>
+      </div>
+    </div>
+    <button class="btn-ble" id="btnBle" onclick="toggleBle()">🔵 BLE</button>
+    <button class="btn-estop" onclick="sendEstop()">E-STOP</button>
+  </div>
+
+  <div class="estop-banner" id="estopBanner">
+    <span>⚠ E-STOP 緊急停止ラッチ中</span>
+    <button class="btn-reset" onclick="sendEstopReset()">停止解除</button>
+  </div>
+
+  <!-- Interactive 2D Mapping Canvas / Camera Toggle -->
+  <div class="map-wrap">
+    <canvas id="mapCanvas"></canvas>
+    <img id="camView" alt="ThorCam preview" />
+    <div class="map-tools">
+      <button class="mbtn" id="btnCamToggle" onclick="toggleViewMode()">📷 カメラ</button>
+      <button class="mbtn" id="btnCamSnap" style="display:none;" onclick="snapCamera()">1枚撮影</button>
+      <button class="mbtn" onclick="centerOnStage()">現在地</button>
+      <button class="mbtn" onclick="fitView()">全体</button>
+      <button class="mbtn" onclick="zoomBy(1.5)">+</button>
+      <button class="mbtn" onclick="zoomBy(1/1.5)">−</button>
+      <button class="mbtn" onclick="clearTrail()">軌跡消去</button>
+    </div>
+    <div class="pin-bar" id="pinBar">
+      <div class="pin-xy" id="pinXyLabel">ピン: (0.00, 0.00) µm</div>
+      <button class="pin-btn reg" onclick="registerPinnedPoint()">📍 登録</button>
+      <button class="pin-btn go" onclick="moveToPin()">🎯 移動</button>
+      <button class="pin-btn cls" onclick="clearPin()">×</button>
+    </div>
+  </div>
+
+  <!-- Bottom Tabs -->
+  <div class="tabs">
+    <button class="tab-btn active" id="tabJog" onclick="switchTab('jog')">🕹 ジョグ移動</button>
+    <button class="tab-btn" id="tabPoints" onclick="switchTab('points')">📍 登録地点 (<span id="lblPtCount">0</span>)</button>
+  </div>
+
+  <!-- Tab 1: Jog & Direct Move -->
+  <div class="panel active" id="panelJog">
+    <div class="step-row" id="stepRow">
+      <button class="step-chip" data-step="1">1µm</button>
+      <button class="step-chip" data-step="5">5µm</button>
+      <button class="step-chip" data-step="10">10µm</button>
+      <button class="step-chip active" data-step="50">50µm</button>
+      <button class="step-chip" data-step="200">200µm</button>
+      <button class="step-chip" data-step="500">500µm</button>
+      <button class="step-chip" data-step="1000">1mm</button>
+    </div>
+    <div class="dpad">
+      <button class="jbtn sec" onclick="sendMoveAbs(0, 0)">(0, 0)</button>
+      <button class="jbtn" onclick="sendJog(0, stepUm)">▲ +Y</button>
+      <button class="jbtn sec" onclick="sendRefresh()">🔄 読込</button>
+      <button class="jbtn" onclick="sendJog(-stepUm, 0)">◀ -X</button>
+      <button class="jbtn center" onclick="registerCurrentQuick()"><span>📍</span><span>現在地登録</span></button>
+      <button class="jbtn" onclick="sendJog(stepUm, 0)">+X ▶</button>
+      <div></div>
+      <button class="jbtn" onclick="sendJog(0, -stepUm)">▼ -Y</button>
+      <div></div>
+    </div>
+    <div class="abs-row">
+      <input class="inp" id="inpAbsX" type="number" step="0.5" placeholder="X (µm)" />
+      <input class="inp" id="inpAbsY" type="number" step="0.5" placeholder="Y (µm)" />
+      <button class="btn-go" onclick="moveAbsFromInputs()">移動</button>
+    </div>
+  </div>
+
+  <!-- Tab 2: Registered Points & Detected Spots -->
+  <div class="panel" id="panelPoints">
+    <div class="reg-form">
+      <input class="inp" id="inpLabel" type="text" placeholder="地点名 (空欄で自動 P1..)" />
+      <input class="inp" id="inpNote" type="text" placeholder="メモ (任意)" />
+      <button class="btn-reg-now" id="btnRegForm" onclick="registerFromForm()">📍 現在地登録</button>
+    </div>
+    <div class="list-filter">
+      <button class="fchip active" id="fltReg" onclick="setListFilter('reg')">📍 登録地点 (<span id="cntReg">0</span>)</button>
+      <button class="fchip" id="fltSpots" onclick="setListFilter('spots')">✨ 検出輝点 (<span id="cntSpots">0</span>)</button>
+    </div>
+    <div class="pts-list" id="ptsList"></div>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<div class="auth-modal" id="authModal">
+  <div class="auth-card">
+    <div style="font-weight:800;font-size:15px;">🔑 アクセストークン入力</div>
+    <div style="font-size:12px;color:var(--muted);">PC 側の「📱 スマホ操作」タブの QR コードから開くか、トークンを入力してください。</div>
+    <input class="inp" id="inpToken" type="text" placeholder="トークン" />
+    <button class="btn-go" onclick="applyManualToken()">接続する</button>
+  </div>
+</div>
+
+<script>
+const BLE_SVC = '7a4c0001-9f3e-4b2a-a8d1-5e6c3f01a401';
+const BLE_CMD = '7a4c0002-9f3e-4b2a-a8d1-5e6c3f01a401';
+const BLE_TEL = '7a4c0003-9f3e-4b2a-a8d1-5e6c3f01a401';
+const BLE_PTS = '7a4c0004-9f3e-4b2a-a8d1-5e6c3f01a401';
+
+let token = new URLSearchParams(location.search).get('t') || sessionStorage.getItem('fc401_tok') || '';
+if (token) sessionStorage.setItem('fc401_tok', token);
+
+let ws = null;
+let wsConnected = false;
+let wsRttMs = null;
+let bleDev = null, bleCmdChar = null, bleTelChar = null, blePtsChar = null, bleConnected = false;
+
+let stepUm = 50;
+let viewMode = 'map';
+let listFilter = 'reg';
+let mapImg = null;
+let loadedMapVer = -1;
+let loadedCamVer = -1;
+let pinnedXY = null;
+let userMovedView = false;
+
+let state = {
+  stage: { x_um: 0, y_um: 0, connected: false, simulation: true, limits: { x_min: -15000, x_max: 15000, y_min: -15000, y_max: 15000 } },
+  busy: false,
+  estop_latched: false,
+  needle_retracted: true,
+  status_text: '',
+  trail: [],
+  map: { has_image: false, version: 0, x_min: -500, x_max: 500, y_min: -500, y_max: 500 },
+  spots: [],
+  points: [],
+  camera: { has_frame: false, version: 0 },
+  counter: { connected: false, running: false, net_cps: 0 }
+};
+
+// Viewport: world (um) -> canvas CSS px
+let viewCx = 0, viewCy = 0, viewScale = 0.5; // px per um
+let dirty = true;
+
+function toast(msg) {
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.classList.add('show');
+  clearTimeout(toast._t);
+  toast._t = setTimeout(() => el.classList.remove('show'), 2200);
+}
+
+// Step buttons
+document.getElementById('stepRow').addEventListener('click', (e) => {
+  const b = e.target.closest('.step-chip');
+  if (!b) return;
+  stepUm = parseFloat(b.dataset.step) || 50;
+  document.querySelectorAll('.step-chip').forEach(c => c.classList.toggle('active', c === b));
+});
+
+function switchTab(name) {
+  document.getElementById('tabJog').classList.toggle('active', name === 'jog');
+  document.getElementById('tabPoints').classList.toggle('active', name === 'points');
+  document.getElementById('panelJog').classList.toggle('active', name === 'jog');
+  document.getElementById('panelPoints').classList.toggle('active', name === 'points');
+  setTimeout(resizeCanvas, 20);
+}
+
+function setListFilter(mode) {
+  listFilter = mode;
+  document.getElementById('fltReg').classList.toggle('active', mode === 'reg');
+  document.getElementById('fltSpots').classList.toggle('active', mode === 'spots');
+  renderList();
+}
+
+function toggleViewMode() {
+  viewMode = (viewMode === 'map') ? 'cam' : 'map';
+  document.getElementById('mapCanvas').style.display = (viewMode === 'map') ? 'block' : 'none';
+  document.getElementById('camView').style.display = (viewMode === 'cam') ? 'block' : 'none';
+  document.getElementById('btnCamSnap').style.display = (viewMode === 'cam') ? 'inline-block' : 'none';
+  document.getElementById('btnCamToggle').textContent = (viewMode === 'cam') ? '🗺 マップ' : '📷 カメラ';
+  document.getElementById('btnCamToggle').classList.toggle('active', viewMode === 'cam');
+  if (viewMode === 'cam') refreshCamImage(true);
+  else { resizeCanvas(); dirty = true; }
+}
+
+function applyManualToken() {
+  const v = document.getElementById('inpToken').value.trim();
+  if (!v) return;
+  token = v;
+  sessionStorage.setItem('fc401_tok', token);
+  document.getElementById('authModal').classList.remove('show');
+  connectWs();
+}
+
+// -------------------------------------------------------------------
+// Hybrid Transport: Direct Binary BLE (<10 ms) + Persistent WebSocket
+// -------------------------------------------------------------------
+function buildBinCmd(opcode, a, b) {
+  const buf = new ArrayBuffer(opcode <= 2 ? 9 : 1);
+  const dv = new DataView(buf);
+  dv.setUint8(0, opcode);
+  if (opcode <= 2) {
+    dv.setFloat32(1, a, true);
+    dv.setFloat32(5, b, true);
+  }
+  return buf;
+}
+
+async function sendFastBinary(opcode, a, b, jsonFallback) {
+  const buf = buildBinCmd(opcode, a || 0, b || 0);
+  // Prefer direct BLE WriteWithoutResponse when connected (zero network hop!)
+  if (bleConnected && bleCmdChar) {
+    try {
+      if (bleCmdChar.writeValueWithoutResponse) {
+        await bleCmdChar.writeValueWithoutResponse(buf);
+      } else {
+        await bleCmdChar.writeValue(buf);
+      }
+      return true;
+    } catch (err) {
+      console.warn('BLE write failed, falling back to WS:', err);
+    }
+  }
+  if (wsConnected && ws && ws.readyState === WebSocket.OPEN) {
+    ws.send(buf);
+    return true;
+  }
+  return sendJsonCmd(jsonFallback);
+}
+
+async function sendJsonCmd(obj) {
+  if (wsConnected && ws && ws.readyState === WebSocket.OPEN) {
+    ws.send(JSON.stringify(obj));
+    return true;
+  }
+  if (bleConnected && bleCmdChar) {
+    try {
+      const enc = new TextEncoder().encode(JSON.stringify(obj));
+      if (enc.byteLength <= 500) {
+        if (bleCmdChar.writeValueWithoutResponse) await bleCmdChar.writeValueWithoutResponse(enc);
+        else await bleCmdChar.writeValue(enc);
+        return true;
+      }
+    } catch (err) {
+      console.warn('BLE JSON write failed:', err);
+    }
+  }
+  try {
+    const r = await fetch('/api/cmd?t=' + encodeURIComponent(token), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Auth-Token': token },
+      body: JSON.stringify(obj)
+    });
+    if (r.status === 401 || r.status === 403) {
+      document.getElementById('authModal').classList.add('show');
+      return false;
+    }
+    return r.ok;
+  } catch (e) {
+    toast('PC に接続されていません');
+    return false;
+  }
+}
+
+function sendJog(dx, dy) {
+  if (state.estop_latched) { toast('E-STOP 中です。先に停止解除してください'); return; }
+  sendFastBinary(0x01, dx, dy, { op: 'jog', dx_um: dx, dy_um: dy });
+}
+function sendMoveAbs(x, y) {
+  if (state.estop_latched) { toast('E-STOP 中です。先に停止解除してください'); return; }
+  sendFastBinary(0x02, x, y, { op: 'move_abs', x_um: x, y_um: y });
+}
+function sendEstop() {
+  sendFastBinary(0x03, 0, 0, { op: 'estop' });
+  toast('🔴 緊急停止 (E-STOP) を送信しました');
+}
+function sendEstopReset() {
+  sendFastBinary(0x04, 0, 0, { op: 'estop_reset' });
+}
+function sendRefresh() {
+  sendFastBinary(0x05, 0, 0, { op: 'refresh' });
+  toast('現在座標 (q:) を再読込中...');
+}
+function snapCamera() {
+  sendJsonCmd({ op: 'snap_camera' });
+  toast('カメラ 1 枚撮影中...');
+}
+function clearTrail() {
+  sendJsonCmd({ op: 'clear_trail' });
+  state.trail = [];
+  dirty = true;
+}
+function moveAbsFromInputs() {
+  const x = parseFloat(document.getElementById('inpAbsX').value);
+  const y = parseFloat(document.getElementById('inpAbsY').value);
+  if (!Number.isFinite(x) || !Number.isFinite(y)) { toast('X と Y に数値を入力してください'); return; }
+  sendMoveAbs(x, y);
+}
+
+// Point Registration
+function registerCurrentQuick() {
+  const sx = state.stage.x_um, sy = state.stage.y_um;
+  sendJsonCmd({ op: 'add_point', use_current: true, x_um: sx, y_um: sy, label: '', note: '' });
+  toast(`📍 現在地 (${sx.toFixed(1)}, ${sy.toFixed(1)}) µm を登録しました`);
+}
+
+function registerPinnedPoint() {
+  if (!pinnedXY) return;
+  const lbl = document.getElementById('inpLabel').value.trim();
+  const note = document.getElementById('inpNote').value.trim();
+  sendJsonCmd({ op: 'add_point', use_current: false, x_um: pinnedXY.x, y_um: pinnedXY.y, label: lbl, note: note });
+  toast(`📍 ピン (${pinnedXY.x.toFixed(1)}, ${pinnedXY.y.toFixed(1)}) µm を登録しました`);
+  document.getElementById('inpLabel').value = '';
+  document.getElementById('inpNote').value = '';
+  clearPin();
+}
+
+function registerFromForm() {
+  const lbl = document.getElementById('inpLabel').value.trim();
+  const note = document.getElementById('inpNote').value.trim();
+  if (pinnedXY) {
+    registerPinnedPoint();
+    return;
+  }
+  const sx = state.stage.x_um, sy = state.stage.y_um;
+  sendJsonCmd({ op: 'add_point', use_current: true, x_um: sx, y_um: sy, label: lbl, note: note });
+  toast(`📍 地点を登録しました (${sx.toFixed(1)}, ${sy.toFixed(1)}) µm`);
+  document.getElementById('inpLabel').value = '';
+  document.getElementById('inpNote').value = '';
+}
+
+function moveToPin() {
+  if (!pinnedXY) return;
+  sendMoveAbs(pinnedXY.x, pinnedXY.y);
+  toast(`🎯 (${pinnedXY.x.toFixed(1)}, ${pinnedXY.y.toFixed(1)}) µm へ移動`);
+}
+
+function clearPin() {
+  pinnedXY = null;
+  document.getElementById('pinBar').classList.remove('show');
+  document.getElementById('btnRegForm').textContent = '📍 現在地登録';
+  dirty = true;
+}
+
+function movePoint(pid) {
+  sendJsonCmd({ op: 'move_point', point_id: pid });
+}
+function editPoint(pid, oldLabel, oldNote) {
+  const label = prompt('地点名を入力:', oldLabel);
+  if (label === null) return;
+  const note = prompt('メモを入力:', oldNote || '');
+  if (note === null) return;
+  sendJsonCmd({ op: 'update_point', point_id: pid, label: label.trim(), note: note.trim() });
+}
+function deletePoint(pid, label) {
+  if (!confirm(`地点「${label}」を削除しますか？`)) return;
+  sendJsonCmd({ op: 'delete_point', point_id: pid });
+}
+function promotePointToSpot(pid) {
+  sendJsonCmd({ op: 'point_to_spot', point_id: pid });
+  toast('⭐ PC の測定候補輝点へ追加しました');
+}
+
+// -------------------------------------------------------------------
+// WebSocket Connection
+// -------------------------------------------------------------------
+function connectWs() {
+  if (!token) {
+    document.getElementById('authModal').classList.add('show');
+    return;
+  }
+  if (ws) { try { ws.close(); } catch {} }
+  const proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
+  const url = proto + location.host + '/ws?t=' + encodeURIComponent(token);
+  ws = new WebSocket(url);
+  ws.onopen = () => {
+    wsConnected = true;
+    updateConnPill();
+    pingWs();
+  };
+  ws.onclose = () => {
+    wsConnected = false;
+    updateConnPill();
+    setTimeout(connectWs, 1200);
+  };
+  ws.onerror = () => { wsConnected = false; updateConnPill(); };
+  ws.onmessage = (ev) => {
+    try {
+      const msg = JSON.parse(ev.data);
+      if (msg.type === 'pong' && msg.ts) {
+        wsRttMs = Math.max(0, Math.round(performance.now() - msg.ts));
+        updateConnPill();
+      } else if (msg.type === 'state' && msg.data) {
+        applyState(msg.data);
+      }
+    } catch {}
+  };
+}
+
+function pingWs() {
+  if (wsConnected && ws && ws.readyState === WebSocket.OPEN) {
+    ws.send(JSON.stringify({ op: 'ping', ts: performance.now() }));
+  }
+}
+setInterval(pingWs, 3000);
+
+// -------------------------------------------------------------------
+// Direct Web Bluetooth (BLE GATT) — Android Chrome / iOS Bluefy
+// -------------------------------------------------------------------
+async function toggleBle() {
+  if (bleConnected && bleDev) {
+    try { bleDev.gatt.disconnect(); } catch {}
+    bleConnected = false; bleCmdChar = null; bleTelChar = null; blePtsChar = null;
+    updateConnPill();
+    return;
+  }
+  if (!navigator.bluetooth) {
+    toast('このブラウザは Web Bluetooth 非対応です（Bluetooth テザリング WebSocket で操作できます / iPhone BLE直接続は Bluefy 対応）');
+    return;
+  }
+  try {
+    bleDev = await navigator.bluetooth.requestDevice({
+      filters: [{ services: [BLE_SVC] }],
+      optionalServices: [BLE_SVC]
+    });
+    bleDev.addEventListener('gattserverdisconnected', () => {
+      bleConnected = false; bleCmdChar = null; bleTelChar = null; blePtsChar = null;
+      updateConnPill();
+      toast('BLE 切断されました');
+    });
+    const server = await bleDev.gatt.connect();
+    const svc = await server.getPrimaryService(BLE_SVC);
+    bleCmdChar = await svc.getCharacteristic(BLE_CMD);
+    bleTelChar = await svc.getCharacteristic(BLE_TEL);
+    blePtsChar = await svc.getCharacteristic(BLE_PTS);
+
+    await bleTelChar.startNotifications();
+    bleTelChar.addEventListener('characteristicvaluechanged', (ev) => {
+      const dv = ev.target.value;
+      if (dv.byteLength >= 18) {
+        const x = dv.getFloat32(0, true);
+        const y = dv.getFloat32(4, true);
+        const cps = dv.getFloat32(8, true);
+        const flags = dv.getUint8(12);
+        state.stage.x_um = x;
+        state.stage.y_um = y;
+        state.busy = !!(flags & 0x01);
+        state.estop_latched = !!(flags & 0x02);
+        state.stage.connected = !!(flags & 0x04);
+        state.needle_retracted = !!(flags & 0x08);
+        state.counter.net_cps = cps;
+        updateHeader();
+        dirty = true;
+      }
+    });
+    bleConnected = true;
+    updateConnPill();
+    toast('🔵 BLE 直接接続完了 (超低遅延モード)');
+  } catch (err) {
+    toast('BLE 接続キャンセル/失敗: ' + (err && err.message ? err.message : err));
+  }
+}
+
+function updateConnPill() {
+  const pill = document.getElementById('pillConn');
+  const bbtn = document.getElementById('btnBle');
+  bbtn.classList.toggle('connected', bleConnected);
+  bbtn.textContent = bleConnected ? '🔵 BLE接続済' : '🔵 BLE';
+  if (bleConnected && wsConnected) {
+    pill.textContent = `BLE + WS ${wsRttMs != null ? wsRttMs + 'ms' : ''}`;
+    pill.className = 'pill ble';
+  } else if (bleConnected) {
+    pill.textContent = 'BLE 直接接続';
+    pill.className = 'pill ble';
+  } else if (wsConnected) {
+    pill.textContent = `WS 接続 ${wsRttMs != null ? wsRttMs + 'ms' : ''}`;
+    pill.className = 'pill ok';
+  } else {
+    pill.textContent = '再接続中...';
+    pill.className = 'pill err';
+  }
+}
+
+function applyState(data) {
+  const prevMapVer = state.map ? state.map.version : -1;
+  state = Object.assign({}, state, data);
+  updateHeader();
+  renderList();
+
+  if (state.map && state.map.has_image && state.map.version !== loadedMapVer) {
+    loadedMapVer = state.map.version;
+    const img = new Image();
+    img.onload = () => {
+      mapImg = img;
+      if (!userMovedView || prevMapVer !== loadedMapVer) fitView();
+      dirty = true;
+    };
+    img.src = `/api/map.png?t=${encodeURIComponent(token)}&v=${loadedMapVer}`;
+  } else if (!state.map || !state.map.has_image) {
+    mapImg = null;
+  }
+
+  if (viewMode === 'cam' && state.camera && state.camera.has_frame && state.camera.version !== loadedCamVer) {
+    refreshCamImage(false);
+  }
+  dirty = true;
+}
+
+function refreshCamImage(force) {
+  if (!state.camera || !state.camera.has_frame) return;
+  if (!force && state.camera.version === loadedCamVer) return;
+  loadedCamVer = state.camera.version;
+  document.getElementById('camView').src = `/api/camera.jpg?t=${encodeURIComponent(token)}&v=${loadedCamVer}&ts=${Date.now()}`;
+}
+
+function updateHeader() {
+  const sx = Number(state.stage.x_um || 0);
+  const sy = Number(state.stage.y_um || 0);
+  document.getElementById('lblXY').textContent = `X: ${sx >= 0 ? '+' : ''}${sx.toFixed(2)} / Y: ${sy >= 0 ? '+' : ''}${sy.toFixed(2)} µm`;
+
+  const stPill = document.getElementById('pillState');
+  if (state.estop_latched) {
+    stPill.textContent = 'E-STOP'; stPill.className = 'pill err';
+  } else if (state.busy) {
+    stPill.textContent = '移動中...'; stPill.className = 'pill busy';
+  } else if (state.stage.connected) {
+    stPill.textContent = state.stage.simulation ? '仮想接続' : '実機接続';
+    stPill.className = 'pill ok';
+  } else {
+    stPill.textContent = '待機中'; stPill.className = 'pill';
+  }
+  document.getElementById('estopBanner').classList.toggle('show', !!state.estop_latched);
+
+  const cpsEl = document.getElementById('pillCps');
+  const cps = Number((state.counter && state.counter.net_cps) || 0);
+  if ((state.counter && (state.counter.connected || state.counter.running)) || cps > 0) {
+    cpsEl.style.display = 'inline-flex';
+    cpsEl.textContent = cps >= 1000 ? (cps / 1000).toFixed(2) + ' kcps' : cps.toFixed(0) + ' cps';
+  } else {
+    cpsEl.style.display = 'none';
+  }
+}
+
+function escHtml(s) {
+  return String(s || '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+function renderList() {
+  const pts = state.points || [];
+  const sps = state.spots || [];
+  document.getElementById('lblPtCount').textContent = pts.length;
+  document.getElementById('cntReg').textContent = pts.length;
+  document.getElementById('cntSpots').textContent = sps.length;
+
+  const box = document.getElementById('ptsList');
+  if (listFilter === 'reg') {
+    if (!pts.length) {
+      box.innerHTML = '<div style="color:var(--muted);font-size:12px;text-align:center;padding:18px;">登録地点はまだありません。<br>「📍 現在地登録」またはマップ上をタップして登録できます。</div>';
+      return;
+    }
+    box.innerHTML = pts.slice().reverse().map(p => `
+      <div class="pt-card">
+        <div class="pt-info" onclick="focusXY(${p.x_um}, ${p.y_um})">
+          <div class="pt-title">★ ${escHtml(p.label)} <span style="font-size:10px;color:var(--muted);">${p.source === 'mobile' ? '📱' : '💻'}</span></div>
+          <div class="pt-xy">(${Number(p.x_um).toFixed(2)}, ${Number(p.y_um).toFixed(2)}) µm</div>
+          ${p.note ? `<div class="pt-note">${escHtml(p.note)}</div>` : ''}
+        </div>
+        <div class="pt-acts">
+          <button class="sbtn go" onclick="movePoint(${p.point_id})">🎯 移動</button>
+          <button class="sbtn star" title="PCの輝点測定候補へ追加" onclick="promotePointToSpot(${p.point_id})">⭐</button>
+          <button class="sbtn" onclick="editPoint(${p.point_id}, '${escHtml(p.label).replace(/'/g,"\\'")}', '${escHtml(p.note).replace(/'/g,"\\'")}')">✏</button>
+          <button class="sbtn del" onclick="deletePoint(${p.point_id}, '${escHtml(p.label).replace(/'/g,"\\'")}')">🗑</button>
+        </div>
+      </div>`).join('');
+  } else {
+    if (!sps.length) {
+      box.innerHTML = '<div style="color:var(--muted);font-size:12px;text-align:center;padding:18px;">検出輝点がまだありません（PC 側で散乱スキャンまたは 1 枚輝点検出を実行してください）。</div>';
+      return;
+    }
+    box.innerHTML = sps.map(s => {
+      const isSp = s.status === 'single_photon';
+      const g2t = (s.g2_zero != null) ? ` g(2)=${Number(s.g2_zero).toFixed(2)}` : '';
+      return `
+      <div class="pt-card ${isSp ? 'sp' : ''}">
+        <div class="pt-info" onclick="focusXY(${s.x_um}, ${s.y_um})">
+          <div class="pt-title">${isSp ? '★ 単一光子 ' : ''}#${s.spot_id}${g2t}</div>
+          <div class="pt-xy">(${Number(s.x_um).toFixed(2)}, ${Number(s.y_um).toFixed(2)}) µm</div>
+        </div>
+        <div class="pt-acts">
+          <button class="sbtn go" onclick="sendMoveAbs(${s.x_um}, ${s.y_um})">🎯 移動</button>
+        </div>
+      </div>`;
+    }).join('');
+  }
+}
+
+// -------------------------------------------------------------------
+// Interactive 60 fps HTML5 Canvas Map (Pan / Pinch Zoom / Tap-to-Pin)
+// -------------------------------------------------------------------
+const canvas = document.getElementById('mapCanvas');
+const ctx = canvas.getContext('2d');
+let cw = 320, ch = 240, dpr = 1;
+
+function resizeCanvas() {
+  const rect = canvas.parentElement.getBoundingClientRect();
+  cw = Math.max(100, rect.width);
+  ch = Math.max(100, rect.height);
+  dpr = Math.min(2, window.devicePixelRatio || 1);
+  canvas.width = Math.round(cw * dpr);
+  canvas.height = Math.round(ch * dpr);
+  dirty = true;
+}
+window.addEventListener('resize', resizeCanvas);
+
+function worldToScreen(wx, wy) {
+  return [cw * 0.5 + (wx - viewCx) * viewScale, ch * 0.5 - (wy - viewCy) * viewScale];
+}
+function screenToWorld(sx, sy) {
+  return [viewCx + (sx - cw * 0.5) / viewScale, viewCy - (sy - ch * 0.5) / viewScale];
+}
+
+function centerOnStage() {
+  viewCx = Number(state.stage.x_um || 0);
+  viewCy = Number(state.stage.y_um || 0);
+  userMovedView = true;
+  dirty = true;
+}
+function focusXY(x, y) {
+  viewCx = Number(x); viewCy = Number(y);
+  userMovedView = true;
+  if (viewMode !== 'map') toggleViewMode();
+  dirty = true;
+}
+function zoomBy(factor) {
+  viewScale = Math.min(20.0, Math.max(0.004, viewScale * factor));
+  userMovedView = true;
+  dirty = true;
+}
+function fitView() {
+  let xs = [Number(state.stage.x_um || 0)];
+  let ys = [Number(state.stage.y_um || 0)];
+  if (state.map && state.map.has_image) {
+    xs.push(state.map.x_min, state.map.x_max);
+    ys.push(state.map.y_min, state.map.y_max);
+  }
+  (state.points || []).forEach(p => { xs.push(p.x_um); ys.push(p.y_um); });
+  (state.spots || []).forEach(s => { xs.push(s.x_um); ys.push(s.y_um); });
+  (state.trail || []).forEach(pt => { xs.push(pt[0]); ys.push(pt[1]); });
+
+  const minX = Math.min(...xs), maxX = Math.max(...xs);
+  const minY = Math.min(...ys), maxY = Math.max(...ys);
+  const spanX = Math.max(maxX - minX, 300);
+  const spanY = Math.max(maxY - minY, 300);
+  viewCx = 0.5 * (minX + maxX);
+  viewCy = 0.5 * (minY + maxY);
+  viewScale = Math.min((cw * 0.84) / spanX, (ch * 0.84) / spanY);
+  viewScale = Math.min(20.0, Math.max(0.004, viewScale));
+  dirty = true;
+}
+
+// Pointer gestures (pan + 2-finger pinch + tap to pin)
+const activePtrs = new Map();
+let dragMoved = false;
+let lastSingle = null;
+let lastPinchDist = null;
+
+canvas.addEventListener('pointerdown', (e) => {
+  canvas.setPointerCapture(e.pointerId);
+  const rect = canvas.getBoundingClientRect();
+  const pt = { x: e.clientX - rect.left, y: e.clientY - rect.top };
+  activePtrs.set(e.pointerId, pt);
+  if (activePtrs.size === 1) {
+    dragMoved = false;
+    lastSingle = pt;
+    lastPinchDist = null;
+  } else if (activePtrs.size === 2) {
+    dragMoved = true;
+    const arr = Array.from(activePtrs.values());
+    lastPinchDist = Math.hypot(arr[1].x - arr[0].x, arr[1].y - arr[0].y);
+  }
+});
+
+canvas.addEventListener('pointermove', (e) => {
+  if (!activePtrs.has(e.pointerId)) return;
+  const rect = canvas.getBoundingClientRect();
+  const pt = { x: e.clientX - rect.left, y: e.clientY - rect.top };
+  activePtrs.set(e.pointerId, pt);
+
+  if (activePtrs.size === 1 && lastSingle) {
+    const dx = pt.x - lastSingle.x;
+    const dy = pt.y - lastSingle.y;
+    if (Math.hypot(dx, dy) > 4) dragMoved = true;
+    if (dragMoved) {
+      viewCx -= dx / viewScale;
+      viewCy += dy / viewScale;
+      userMovedView = true;
+      dirty = true;
+    }
+    lastSingle = pt;
+  } else if (activePtrs.size === 2) {
+    const arr = Array.from(activePtrs.values());
+    const dist = Math.hypot(arr[1].x - arr[0].x, arr[1].y - arr[0].y);
+    if (lastPinchDist && dist > 10) {
+      const ratio = dist / lastPinchDist;
+      viewScale = Math.min(20.0, Math.max(0.004, viewScale * ratio));
+      userMovedView = true;
+      dirty = true;
+    }
+    lastPinchDist = dist;
+  }
+});
+
+function onPointerEnd(e) {
+  const rect = canvas.getBoundingClientRect();
+  const sx = e.clientX - rect.left, sy = e.clientY - rect.top;
+  const wasSingle = activePtrs.size === 1;
+  activePtrs.delete(e.pointerId);
+  if (activePtrs.size < 2) lastPinchDist = null;
+  if (activePtrs.size === 1) {
+    lastSingle = Array.from(activePtrs.values())[0];
+  } else {
+    lastSingle = null;
+  }
+  if (wasSingle && !dragMoved) {
+    // Snap to nearby registered point or detected spot if tapped within 20px
+    let best = null, bestD = 20;
+    for (const p of (state.points || [])) {
+      const [px, py] = worldToScreen(p.x_um, p.y_um);
+      const d = Math.hypot(px - sx, py - sy);
+      if (d < bestD) { bestD = d; best = { x: p.x_um, y: p.y_um, label: `★ ${p.label}` }; }
+    }
+    for (const s of (state.spots || [])) {
+      const [px, py] = worldToScreen(s.x_um, s.y_um);
+      const d = Math.hypot(px - sx, py - sy);
+      if (d < bestD) { bestD = d; best = { x: s.x_um, y: s.y_um, label: `輝点 #${s.spot_id}` }; }
+    }
+    const [wx, wy] = best ? [best.x, best.y] : screenToWorld(sx, sy);
+    pinnedXY = { x: wx, y: wy };
+    const tag = best ? `${best.label} ` : 'ピン ';
+    document.getElementById('pinXyLabel').textContent = `${tag}(${wx.toFixed(1)}, ${wy.toFixed(1)}) µm`;
+    document.getElementById('pinBar').classList.add('show');
+    document.getElementById('btnRegForm').textContent = '📍 ピン位置を登録';
+    document.getElementById('inpAbsX').value = wx.toFixed(2);
+    document.getElementById('inpAbsY').value = wy.toFixed(2);
+    dirty = true;
+  }
+}
+canvas.addEventListener('pointerup', onPointerEnd);
+canvas.addEventListener('pointercancel', onPointerEnd);
+canvas.addEventListener('wheel', (e) => {
+  e.preventDefault();
+  zoomBy(e.deltaY < 0 ? 1.25 : 0.8);
+}, { passive: false });
+
+function niceGridStep(pxPerUm) {
+  const targetUm = 65 / Math.max(pxPerUm, 1e-6);
+  const steps = [1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000];
+  for (const s of steps) if (s >= targetUm) return s;
+  return 10000;
+}
+
+function drawStar(cx, cy, r, fill, stroke) {
+  ctx.beginPath();
+  for (let i = 0; i < 10; i++) {
+    const a = (i * Math.PI) / 5 - Math.PI / 2;
+    const rad = (i % 2 === 0) ? r : r * 0.45;
+    const x = cx + Math.cos(a) * rad, y = cy + Math.sin(a) * rad;
+    if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+  }
+  ctx.closePath();
+  ctx.fillStyle = fill; ctx.fill();
+  ctx.strokeStyle = stroke; ctx.lineWidth = 1.3; ctx.stroke();
+}
+
+function drawMap() {
+  if (!dirty) return;
+  dirty = false;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.fillStyle = '#070b10';
+  ctx.fillRect(0, 0, cw, ch);
+
+  // 1. Scatter Map background image
+  if (mapImg && state.map && state.map.has_image) {
+    const [x0, yTop] = worldToScreen(state.map.x_min, state.map.y_max);
+    const [x1, yBot] = worldToScreen(state.map.x_max, state.map.y_min);
+    ctx.imageSmoothingEnabled = false;
+    ctx.drawImage(mapImg, x0, yTop, x1 - x0, yBot - yTop);
+    ctx.strokeStyle = 'rgba(56, 189, 248, 0.35)';
+    ctx.lineWidth = 1;
+    ctx.strokeRect(x0, yTop, x1 - x0, yBot - yTop);
+  }
+
+  // 2. Coordinate Grid
+  const [wMinX, wMaxY] = screenToWorld(0, 0);
+  const [wMaxX, wMinY] = screenToWorld(cw, ch);
+  const gStep = niceGridStep(viewScale);
+  ctx.strokeStyle = 'rgba(148, 163, 184, 0.14)';
+  ctx.lineWidth = 1;
+  ctx.font = '10px ui-monospace, Consolas, monospace';
+  ctx.fillStyle = 'rgba(148, 163, 184, 0.65)';
+
+  const gx0 = Math.floor(wMinX / gStep) * gStep;
+  for (let gx = gx0; gx <= wMaxX; gx += gStep) {
+    const [sx] = worldToScreen(gx, 0);
+    ctx.beginPath(); ctx.moveTo(sx, 0); ctx.lineTo(sx, ch); ctx.stroke();
+    ctx.fillText(Math.abs(gx) >= 1000 ? (gx/1000)+'mm' : gx+'', sx + 2, ch - 4);
+  }
+  const gy0 = Math.floor(wMinY / gStep) * gStep;
+  for (let gy = gy0; gy <= wMaxY; gy += gStep) {
+    const [, sy] = worldToScreen(0, gy);
+    ctx.beginPath(); ctx.moveTo(0, sy); ctx.lineTo(cw, sy); ctx.stroke();
+    ctx.fillText(Math.abs(gy) >= 1000 ? (gy/1000)+'mm' : gy+'', 3, sy - 2);
+  }
+
+  // Origin axes
+  const [ox, oy] = worldToScreen(0, 0);
+  ctx.strokeStyle = 'rgba(148, 163, 184, 0.32)';
+  ctx.beginPath(); ctx.moveTo(ox, 0); ctx.lineTo(ox, ch); ctx.moveTo(0, oy); ctx.lineTo(cw, oy); ctx.stroke();
+
+  // Soft-limit box
+  const lim = (state.stage && state.stage.limits) || { x_min: -15000, x_max: 15000, y_min: -15000, y_max: 15000 };
+  const [lx0, lyTop] = worldToScreen(lim.x_min, lim.y_max);
+  const [lx1, lyBot] = worldToScreen(lim.x_max, lim.y_min);
+  ctx.save();
+  ctx.setLineDash([5, 4]);
+  ctx.strokeStyle = 'rgba(248, 113, 113, 0.45)';
+  ctx.strokeRect(lx0, lyTop, lx1 - lx0, lyBot - lyTop);
+  ctx.restore();
+
+  // 3. Stage trajectory trail
+  const trail = state.trail || [];
+  if (trail.length >= 2) {
+    ctx.beginPath();
+    for (let i = 0; i < trail.length; i++) {
+      const [px, py] = worldToScreen(trail[i][0], trail[i][1]);
+      if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+    }
+    ctx.strokeStyle = 'rgba(34, 197, 94, 0.55)';
+    ctx.lineWidth = 2;
+    ctx.stroke();
+  }
+
+  // 4. Detected spots
+  for (const s of (state.spots || [])) {
+    const [px, py] = worldToScreen(s.x_um, s.y_um);
+    if (px < -20 || px > cw + 20 || py < -20 || py > ch + 20) continue;
+    const isSp = s.status === 'single_photon';
+    ctx.beginPath();
+    ctx.arc(px, py, isSp ? 7 : 4.5, 0, Math.PI * 2);
+    ctx.strokeStyle = isSp ? '#ff2a2a' : '#38bdf8';
+    ctx.lineWidth = isSp ? 2.2 : 1.4;
+    ctx.stroke();
+    if (isSp) {
+      ctx.fillStyle = '#fecaca';
+      ctx.font = 'bold 10px sans-serif';
+      ctx.fillText('#' + s.spot_id, px + 8, py - 4);
+    }
+  }
+
+  // 5. Registered Points (gold stars + labels)
+  for (const p of (state.points || [])) {
+    const [px, py] = worldToScreen(p.x_um, p.y_um);
+    if (px < -30 || px > cw + 30 || py < -30 || py > ch + 30) continue;
+    drawStar(px, py, 8, '#fbbf24', '#78350f');
+    const txt = p.label || ('P' + p.point_id);
+    ctx.font = 'bold 11px sans-serif';
+    const tw = ctx.measureText(txt).width;
+    ctx.fillStyle = 'rgba(120, 53, 15, 0.88)';
+    ctx.fillRect(px + 9, py - 15, tw + 8, 15);
+    ctx.strokeStyle = '#f59e0b';
+    ctx.lineWidth = 1;
+    ctx.strokeRect(px + 9, py - 15, tw + 8, 15);
+    ctx.fillStyle = '#fef3c7';
+    ctx.fillText(txt, px + 13, py - 4);
+  }
+
+  // 6. Tapped Pin (amber crosshair)
+  if (pinnedXY) {
+    const [px, py] = worldToScreen(pinnedXY.x, pinnedXY.y);
+    ctx.strokeStyle = '#f59e0b';
+    ctx.lineWidth = 1.8;
+    ctx.beginPath();
+    ctx.moveTo(px - 12, py); ctx.lineTo(px + 12, py);
+    ctx.moveTo(px, py - 12); ctx.lineTo(px, py + 12);
+    ctx.stroke();
+    ctx.beginPath(); ctx.arc(px, py, 6, 0, Math.PI * 2); ctx.stroke();
+  }
+
+  // 7. Live Stage Crosshair (emerald green)
+  const [stx, sty] = worldToScreen(Number(state.stage.x_um || 0), Number(state.stage.y_um || 0));
+  ctx.save();
+  ctx.setLineDash([4, 4]);
+  ctx.strokeStyle = 'rgba(34, 197, 94, 0.55)';
+  ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.moveTo(stx, 0); ctx.lineTo(stx, ch); ctx.moveTo(0, sty); ctx.lineTo(cw, sty); ctx.stroke();
+  ctx.restore();
+  ctx.beginPath(); ctx.arc(stx, sty, 6.5, 0, Math.PI * 2);
+  ctx.fillStyle = 'rgba(34, 197, 94, 0.35)'; ctx.fill();
+  ctx.strokeStyle = '#22c55e'; ctx.lineWidth = 2.2; ctx.stroke();
+  ctx.beginPath(); ctx.arc(stx, sty, 2.2, 0, Math.PI * 2);
+  ctx.fillStyle = '#bbf7d0'; ctx.fill();
+}
+
+function animLoop() {
+  drawMap();
+  requestAnimationFrame(animLoop);
+}
+
+resizeCanvas();
+fitView();
+animLoop();
+connectWs();
+</script>
+</body>
+</html>
