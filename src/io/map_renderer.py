@@ -1,36 +1,116 @@
 from __future__ import annotations
 
 from enum import Enum
+from functools import lru_cache
 from pathlib import Path
 from typing import Sequence
 
 import numpy as np
 from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.figure import Figure
+from matplotlib.font_manager import FontProperties, fontManager
 from matplotlib.lines import Line2D
 from matplotlib.patches import Circle, Rectangle
 
 from src.models import G2Result, ScatterSpot, SpotStatus, StitchedMap
+
+_CJK_FONT_CANDIDATES: tuple[str, ...] = (
+    "Yu Gothic",
+    "Meiryo",
+    "MS Gothic",
+    "Noto Sans CJK JP",
+    "IPAGothic",
+    "Hiragino Sans",
+)
+
+
+@lru_cache(maxsize=1)
+def _find_cjk_font_family() -> str | None:
+    installed = {f.name for f in fontManager.ttflist}
+    for candidate in _CJK_FONT_CANDIDATES:
+        if candidate in installed:
+            return candidate
+    return None
+
+
+def _text_fontproperties(text: str) -> FontProperties | None:
+    if any(ord(ch) > 0x7F for ch in text):
+        fam = _find_cjk_font_family()
+        if fam is not None:
+            return FontProperties(family=fam)
+    return None
 
 _SCALEBAR_CANDIDATES_UM: tuple[float, ...] = (
     0.5, 1.0, 2.0, 5.0, 10.0, 20.0, 25.0, 50.0, 100.0, 200.0, 250.0, 500.0, 1000.0, 2000.0, 5000.0,
 )
 
 
-def _compute_contrast_bounds(image: np.ndarray) -> tuple[float, float]:
-    arr = np.asarray(image, dtype=np.float64)
-    if arr.size == 0:
+def compute_display_contrast_bounds(
+    image: np.ndarray,
+    bit_depth: int | None = None,
+) -> tuple[float, float]:
+    """Compute sparse-signal-aware display contrast bounds (prevents 8-bit dark-field whiteout)."""
+    raw = np.asarray(image)
+    if raw.ndim == 3:
+        raw = raw.mean(axis=2)
+    h, w = raw.shape[:2]
+    if raw.size == 0:
         return 0.0, 1.0
-    finite = arr[np.isfinite(arr)]
+    is_int = np.issubdtype(raw.dtype, np.integer)
+    sample = raw[::4, ::4] if (h >= 64 and w >= 64) else raw
+    arr = np.asarray(sample, dtype=np.float32)
+    finite = arr if is_int else arr[np.isfinite(arr)]
     if finite.size == 0:
         return 0.0, 1.0
-    vmin, vmax = np.percentile(finite, [1.0, 99.5])
-    if not np.isfinite(vmin) or not np.isfinite(vmax) or vmax <= vmin:
+    vmin, p995 = (float(v) for v in np.percentile(finite, [1.0, 99.5]))
+    if not np.isfinite(vmin) or not np.isfinite(p995):
         vmin = float(np.min(finite))
-        vmax = float(np.max(finite))
+        p995 = float(np.max(finite))
+
+    # Full-frame max catches sparse 1-3 px spots missed by 4x4 subsampling
+    if is_int:
+        img_max = float(np.max(raw))
+    else:
+        full_fin = raw[np.isfinite(raw)]
+        img_max = float(np.max(full_fin)) if full_fin.size > 0 else p995
+
+    vmax = p995
+    low_bit = bit_depth is not None and int(bit_depth) <= 8
+    sparse_threshold = 12.0 if low_bit else 8.0
+    if (vmax - vmin) < sparse_threshold:
+        if img_max <= vmin + 5.0:
+            # Pure dark frame (e.g. 0..3 ADU noise): avoid stretching 1-ADU quantization into white snow
+            vmax = max(vmax, vmin + 16.0)
+        else:
+            # Dark background + sparse bright spots: keep noise dark, show faint 6-9 ADU spots AND 255 blobs
+            vmax = min(img_max, max(vmin + 24.0, vmin + 0.15 * (img_max - vmin)))
+
     if vmax <= vmin:
-        return vmin - 1.0, vmax + 1.0
+        return vmin - 1.0, vmin + 1.0
     return float(vmin), float(vmax)
+
+
+def _compute_contrast_bounds(image: np.ndarray) -> tuple[float, float]:
+    return compute_display_contrast_bounds(image)
+
+
+def downsample_max_for_display(image: np.ndarray, max_dim: int = 4096) -> np.ndarray:
+    """Block-max downsample oversized panoramas so bright QD spots stay visible without 1GB matplotlib spikes."""
+    arr = np.asarray(image)
+    if arr.ndim == 3:
+        arr = arr.mean(axis=2)
+    h, w = arr.shape[:2]
+    if h <= max_dim and w <= max_dim:
+        return arr
+    fx = max(1, int(np.ceil(w / float(max_dim))))
+    fy = max(1, int(np.ceil(h / float(max_dim))))
+    pad_h = (fy - (h % fy)) % fy
+    pad_w = (fx - (w % fx)) % fx
+    if pad_h > 0 or pad_w > 0:
+        arr = np.pad(arr, ((0, pad_h), (0, pad_w)), mode="edge")
+    nh = arr.shape[0] // fy
+    nw = arr.shape[1] // fx
+    return arr.reshape(nh, fy, nw, fx).max(axis=(1, 3))
 
 
 def _choose_scalebar_um(width_um: float) -> float:
@@ -83,8 +163,13 @@ def render_annotated_map(
     out_path = Path(output_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
-    img = np.asarray(stitched_map.image, dtype=np.float64)
-    vmin, vmax = _compute_contrast_bounds(img)
+    raw_img = np.asarray(stitched_map.image)
+    if raw_img.ndim == 3:
+        raw_img = raw_img.mean(axis=2)
+    vmin, vmax = compute_display_contrast_bounds(
+        raw_img, bit_depth=getattr(stitched_map, "bit_depth", None)
+    )
+    img = downsample_max_for_display(raw_img, max_dim=4096)
 
     x_min = float(stitched_map.x_min_um)
     x_max = float(stitched_map.x_max_um)
@@ -93,8 +178,9 @@ def render_annotated_map(
     width_um = max(abs(x_max - x_min), 1e-6)
     height_um = max(abs(y_max - y_min), 1e-6)
     min_span = min(width_um, height_um)
+    is_wide_strip = (width_um / height_um) > 6.0
 
-    fig = Figure(figsize=(10.5, 8.5), dpi=180, facecolor="#101318")
+    fig = Figure(figsize=(13.5, 5.2) if is_wide_strip else (10.5, 8.5), dpi=180, facecolor="#101318")
     FigureCanvasAgg(fig)
     ax = fig.add_subplot(111, facecolor="#0b0d11")
 
@@ -106,7 +192,7 @@ def render_annotated_map(
         origin="lower",
         extent=[x_min, x_max, y_min, y_max],
         interpolation="nearest",
-        aspect="equal",
+        aspect="auto" if is_wide_strip else "equal",
     )
 
     single_photon_spots: list[ScatterSpot] = []
@@ -167,18 +253,42 @@ def render_annotated_map(
         sx = float(spot.best_x_um)
         sy = float(spot.best_y_um)
 
-        ring = Circle(
-            (sx, sy),
-            radius=circle_radius,
-            facecolor="none",
-            edgecolor="#ff1744",
-            linewidth=2.3,
-            zorder=10,
-        )
-        ax.add_patch(ring)
+        if is_wide_strip:
+            # Display-space marker stays circular when aspect="auto" stretches wide panorama strips
+            ax.plot(
+                [sx],
+                [sy],
+                marker="o",
+                markersize=14,
+                markerfacecolor="none",
+                markeredgecolor="#ff1744",
+                markeredgewidth=2.2,
+                linestyle="none",
+                zorder=10,
+            )
+            ax.plot(
+                [sx],
+                [sy],
+                marker="+",
+                markersize=18,
+                color="#ff1744",
+                markeredgewidth=1.5,
+                linestyle="none",
+                zorder=11,
+            )
+        else:
+            ring = Circle(
+                (sx, sy),
+                radius=circle_radius,
+                facecolor="none",
+                edgecolor="#ff1744",
+                linewidth=2.3,
+                zorder=10,
+            )
+            ax.add_patch(ring)
 
-        ax.plot([sx - cross_half, sx + cross_half], [sy, sy], color="#ff1744", linewidth=1.5, alpha=0.95, zorder=11)
-        ax.plot([sx, sx], [sy - cross_half, sy + cross_half], color="#ff1744", linewidth=1.5, alpha=0.95, zorder=11)
+            ax.plot([sx - cross_half, sx + cross_half], [sy, sy], color="#ff1744", linewidth=1.5, alpha=0.95, zorder=11)
+            ax.plot([sx, sx], [sy - cross_half, sy + cross_half], color="#ff1744", linewidth=1.5, alpha=0.95, zorder=11)
 
         if spot.g2_result is not None:
             label_text = f"#{spot.spot_id} g2(0)={spot.g2_result.g2_zero:.2f}"
@@ -305,7 +415,15 @@ def render_annotated_map(
     ax.set_ylim(y_min, y_max)
     ax.set_xlabel("X Stage Position (\u00b5m)", color="#e2e8f0", fontsize=10.5, fontweight="bold")
     ax.set_ylabel("Y Stage Position (\u00b5m)", color="#e2e8f0", fontsize=10.5, fontweight="bold")
-    ax.set_title(title, color="#ffffff", fontsize=12.5, fontweight="bold", pad=10)
+    title_fp = _text_fontproperties(title)
+    ax.set_title(
+        title,
+        color="#ffffff",
+        fontsize=12.5,
+        fontweight="bold",
+        pad=10,
+        fontproperties=title_fp,
+    )
     ax.tick_params(colors="#cbd5e1", labelsize=9)
     for spine in ax.spines.values():
         spine.set_color("#475569")

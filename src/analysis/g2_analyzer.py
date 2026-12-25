@@ -46,6 +46,30 @@ class G2Analyzer:
         if tau.ndim != 1 or hist.ndim != 1 or tau.size != hist.size:
             raise ValueError("tau_ns and counts must be 1D arrays of equal length.")
 
+        finite_tau = bool(np.all(np.isfinite(tau))) if tau.size > 0 else True
+        finite_hist = bool(np.all(np.isfinite(hist))) if hist.size > 0 else True
+        finite_period = math.isfinite(float(pulse_period_ns))
+        if not (finite_tau and finite_hist and finite_period) or (hist.size > 0 and float(np.min(hist)) < 0.0):
+            safe_tau = np.nan_to_num(tau, nan=0.0, posinf=0.0, neginf=0.0)
+            safe_hist = np.maximum(np.nan_to_num(hist, nan=0.0, posinf=0.0, neginf=0.0), 0.0)
+            zeros = np.zeros_like(safe_tau, dtype=np.float64)
+            return G2Result(
+                tau_ns=safe_tau,
+                g2_values=zeros,
+                g2_fit=zeros.copy(),
+                g2_zero=1.0,
+                g2_zero_err=1.0,
+                lifetime_ns=0.0,
+                is_single_photon=False,
+                decision="low_signal",
+                acquisition_time_s=float(acquisition_time_s),
+                total_coincidences=0,
+                ch0_cps=float(ch0_cps),
+                ch1_cps=float(ch1_cps),
+                excitation_mode=mode,
+                histogram_counts=safe_hist,
+            )
+
         total_coincidences = int(round(float(np.sum(hist)))) if hist.size > 0 else 0
 
         if tau.size == 0 or total_coincidences < _MIN_TOTAL_COINCIDENCES:
@@ -165,10 +189,10 @@ class G2Analyzer:
         a0 = float(np.clip(1.0 - direct_g2_zero, -0.2, 1.0))
         tau0_bound = min(5.0, max(0.5, 4.0 * dt_ns, 0.05 * max_abs_tau))
         life_min = max(0.25, 0.4 * dt_ns)
-        life_max = max(20.0, 0.5 * max_abs_tau)
+        life_max = max(20.0, 0.5 * max_abs_tau, life_min * 2.0)
         dip_bins = int(np.sum((np.abs(tau) <= 0.25 * max_abs_tau) & (g2_values < 0.75)))
         init_life = max(1.0, 0.5 * dip_bins * dt_ns) if dip_bins >= 2 else (3.0 if max_abs_tau >= 200.0 else 1.5)
-        life_p0 = min(max(init_life, life_min * 1.5), life_max * 0.5)
+        life_p0 = min(max(init_life, life_min * 1.05), life_max * 0.95)
         p0 = [a0, 0.0, life_p0]
         bounds = ([-0.5, -tau0_bound, life_min], [1.05, tau0_bound, life_max])
 
@@ -192,8 +216,7 @@ class G2Analyzer:
             is_degenerate = (
                 (not math.isfinite(fit_err))
                 or fit_err > 0.5
-                or abs(a_fit) < 0.05
-                or lifetime_fit <= life_min * 1.05
+                or (abs(a_fit) >= 0.05 and lifetime_fit <= life_min * 1.05)
             )
             if not is_degenerate:
                 g2_zero = float(np.clip(1.0 - a_fit, 0.0, 2.0))
@@ -229,7 +252,7 @@ class G2Analyzer:
             life2 = float(popt2[1])
             cov2 = float(pcov2[0, 0]) if pcov2.shape == (2, 2) else float("nan")
             err2 = math.sqrt(cov2) if (math.isfinite(cov2) and cov2 >= 0.0) else float("nan")
-            if math.isfinite(err2) and err2 <= 0.5 and abs(a2) >= 0.05 and life2 > life_min * 1.05:
+            if math.isfinite(err2) and err2 <= 0.5 and (abs(a2) < 0.05 or life2 > life_min * 1.05):
                 g2_zero = float(np.clip(1.0 - a2, 0.0, 2.0))
                 g2_zero_err = float(math.hypot(err2, g2_zero * baseline_rel_err))
                 g2_fit = _cw_g2_model(tau, a2, tau0_fixed, life2)
@@ -250,7 +273,9 @@ class G2Analyzer:
     ) -> tuple[np.ndarray, np.ndarray, float, float, float, float]:
         period = max(1.0, float(pulse_period_ns))
         half_win = 0.35 * period
-        max_abs_tau = float(np.max(np.abs(tau)))
+        tau_min = float(np.min(tau))
+        tau_max = float(np.max(tau))
+        max_abs_tau = max(abs(tau_min), abs(tau_max))
         k_max = int(math.floor((max_abs_tau - half_win) / period))
 
         center_mask = np.abs(tau) <= half_win
@@ -260,7 +285,11 @@ class G2Analyzer:
         for k in range(-k_max, k_max + 1):
             if k == 0:
                 continue
-            mask_k = np.abs(tau - k * period) <= half_win
+            center_k = k * period
+            # Require full peak window coverage so asymmetric tau axes do not clip edge side-peaks
+            if center_k - half_win < tau_min - 1e-9 or center_k + half_win > tau_max + 1e-9:
+                continue
+            mask_k = np.abs(tau - center_k) <= half_win
             if np.any(mask_k):
                 side_areas.append(float(np.sum(hist[mask_k])))
 

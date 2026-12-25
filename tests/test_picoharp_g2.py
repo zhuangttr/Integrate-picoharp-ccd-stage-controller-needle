@@ -227,3 +227,187 @@ def test_g2_inconclusive_not_promoted_and_short_lifetime_fit() -> None:
     assert res_short.decision == "single_photon"
     assert res_short.is_single_photon is True
     assert res_short.g2_zero < 0.25
+
+
+def test_picoharp_error_paths_and_dll_dir_retention(monkeypatch) -> None:
+    import os
+    from pathlib import Path
+    from src.models import HardwareError
+
+    class _FailOpenPHLib:
+        def __init__(self) -> None:
+            self.close_called = False
+
+        def PH_OpenDevice(self, devidx, serial_buf):
+            return -1
+
+        def PH_CloseDevice(self, devidx):
+            self.close_called = True
+            return 0
+
+    fake_open = _FailOpenPHLib()
+    ph = PicoHarp300Driver(PicoHarpConfig(simulation=False))
+    ph._load_phlib = lambda: fake_open  # type: ignore[method-assign]
+    with pytest.raises(HardwareError, match="PH_OpenDevice"):
+        ph.connect()
+    assert fake_open.close_called is False
+
+    class _FailSwitchModePHLib:
+        def __init__(self) -> None:
+            self.fail_init = False
+
+        def PH_OpenDevice(self, devidx, serial_buf):
+            return 0
+
+        def PH_Initialize(self, devidx, mode):
+            return -5 if self.fail_init else 0
+
+        def PH_SetSyncDiv(self, devidx, div):
+            return 0
+
+        def PH_SetInputCFD(self, devidx, ch, level, zero):
+            return 0
+
+        def PH_CloseDevice(self, devidx):
+            return 0
+
+    fake_sw = _FailSwitchModePHLib()
+    cfg_sw = PicoHarpConfig(simulation=False, acquisition_mode="t2")
+    ph2 = PicoHarp300Driver(cfg_sw)
+    ph2._load_phlib = lambda: fake_sw  # type: ignore[method-assign]
+    ph2.connect()
+    fake_sw.fail_init = True
+    with pytest.raises(HardwareError, match="PH_Initialize"):
+        ph2.configure(acquisition_mode="histogram")
+    assert ph2.acquisition_mode == "t2"
+    assert cfg_sw.acquisition_mode == "t2"
+    ph2.disconnect()
+
+    # Verify _load_phlib retains add_dll_directory handles only for absolute paths
+    added_dirs: list[str] = []
+    sentinel_handle = object()
+
+    def _fake_add_dll_dir(path_str: str):
+        added_dirs.append(path_str)
+        return sentinel_handle
+
+    def _fake_windll(name: str):
+        if name == "phlib64.dll":
+            raise OSError("not on default search path")
+        return object()
+
+    ph3 = PicoHarp300Driver(PicoHarpConfig(simulation=False))
+    monkeypatch.setattr(os, "add_dll_directory", _fake_add_dll_dir, raising=False)
+    monkeypatch.setattr(ctypes, "WinDLL", _fake_windll, raising=False)
+    monkeypatch.setattr(Path, "is_file", lambda self: str(self).endswith("phlib64.dll"))
+    monkeypatch.setattr(Path, "is_dir", lambda self: True)
+    ph3._load_phlib()
+    assert "." not in added_dirs
+    assert len(added_dirs) == 1
+    assert ph3._dll_dir_handles == [sentinel_handle]
+
+
+def test_thorcam_dcx_pitch_and_exposure_rollback() -> None:
+    from src.config import CameraConfig
+    from src.drivers.thorcam import ThorCamDriver
+    from src.models import CalibrationModel, HardwareError
+
+    # Build a 3x2 8-bit frame with 4-byte padded pitch (1 pad byte per row)
+    raw_mem = ctypes.create_string_buffer(bytes([10, 20, 30, 255, 40, 50, 60, 255]), 8)
+
+    class _FakeDCxDll:
+        def __init__(self) -> None:
+            self.exp_rc = 0
+            self.calls: list[tuple[str, float]] = []
+
+        def is_FreezeVideo(self, hcam, wait):
+            return 0
+
+        def is_SetAutoParameter(self, hcam, param, pval1, pval2):
+            self.calls.append((f"auto_{param:#x}", pval1._obj.value))
+            return 0
+
+        def is_SetFrameRate(self, hcam, fps, new_fps_ptr):
+            self.calls.append(("fps", fps.value))
+            new_fps_ptr._obj.value = fps.value
+            return 0
+
+        def is_Exposure(self, hcam, cmd, ptr, size):
+            self.calls.append(("exp", ptr._obj.value))
+            if self.exp_rc == 0:
+                ptr._obj.value = 42.5
+            return self.exp_rc
+
+    cam = ThorCamDriver(CameraConfig(simulation=False, exposure_ms=30.0), CalibrationModel())
+    cam._connected = True
+    cam._backend = "dcx"
+    cam._dcx_dll = _FakeDCxDll()
+    cam._dcx_hcam = ctypes.c_uint32(1)
+    cam._dcx_mem_ptr = ctypes.c_void_p(ctypes.addressof(raw_mem))
+    cam._dcx_mem_id = ctypes.c_int(1)
+    cam._dcx_width = 3
+    cam._dcx_height = 2
+    cam._dcx_bpp = 8
+    cam._dcx_pitch = 4
+    cam._bit_depth = 8
+
+    assert cam.bit_depth == 8
+    frame = cam.capture_frame(0.0, 0.0)
+    assert frame.image.tolist() == [[10, 20, 30], [40, 50, 60]]
+
+    # Exposure disables auto params, lowers FPS cap BEFORE is_Exposure, syncs config.exposure_ms, and rolls back on failure
+    cam.set_exposure_ms(80.0)
+    assert cam.exposure_ms == pytest.approx(42.5)
+    assert cam.config.exposure_ms == pytest.approx(42.5)
+    call_names = [c[0] for c in cam._dcx_dll.calls]
+    assert "auto_0x8800" in call_names and "auto_0x8802" in call_names
+    fps_idx = call_names.index("fps")
+    exp_idx = call_names.index("exp")
+    assert fps_idx < exp_idx
+    assert cam._dcx_dll.calls[fps_idx][1] <= 1000.0 / 80.0
+
+    cam._dcx_dll.exp_rc = -1
+    with pytest.raises(HardwareError, match="is_Exposure"):
+        cam.set_exposure_ms(100.0)
+    assert cam.exposure_ms == pytest.approx(42.5)
+
+
+def test_picoharp_configure_skips_redundant_calls() -> None:
+    class _CountingPHLib:
+        def __init__(self) -> None:
+            self.sync_calls = 0
+            self.cfd_calls = 0
+
+        def PH_OpenDevice(self, devidx, serial_buf):
+            return 0
+
+        def PH_Initialize(self, devidx, mode):
+            return 0
+
+        def PH_SetSyncDiv(self, devidx, div):
+            self.sync_calls += 1
+            return 0
+
+        def PH_SetInputCFD(self, devidx, ch, level, zero):
+            self.cfd_calls += 1
+            return 0
+
+        def PH_CloseDevice(self, devidx):
+            return 0
+
+    fake = _CountingPHLib()
+    cfg = PicoHarpConfig(simulation=False, acquisition_mode="t2")
+    ph = PicoHarp300Driver(cfg)
+    ph._load_phlib = lambda: fake  # type: ignore[method-assign]
+    ph.connect()
+    assert fake.sync_calls == 1
+    assert fake.cfd_calls == 2
+
+    ph.configure()  # identical params -> no redundant DLL calls
+    assert fake.sync_calls == 1
+    assert fake.cfd_calls == 2
+
+    ph.configure(ch1_offset_ps=60000)  # changed param -> re-applies
+    assert fake.sync_calls == 2
+    assert fake.cfd_calls == 4
+    ph.disconnect()

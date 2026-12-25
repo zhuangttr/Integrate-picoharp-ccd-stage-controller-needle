@@ -5,12 +5,12 @@ from typing import Sequence
 
 import cv2
 import numpy as np
-from scipy.ndimage import gaussian_filter, maximum_filter
-from scipy.optimize import least_squares
 
 from src.models import CalibrationModel, CameraFrame, ScatterSpot, SpotStatus, StagePoint, StitchedMap
 
 _FWHM_FACTOR = 2.0 * math.sqrt(2.0 * math.log(2.0))
+_TARGET_STITCH_PIXELS = 80_000_000
+_MAX_STITCH_PIXELS = 250_000_000
 
 
 class ScatterStitcher:
@@ -59,6 +59,95 @@ class ScatterStitcher:
             "step_x_um": eff_step_x,
             "step_y_um": eff_step_y,
         }
+
+    @staticmethod
+    def estimate_stage_limit_x_layout(
+        x_min_um: float,
+        x_max_um: float,
+        calibration: CalibrationModel,
+        overlap_ratio: float = 0.05,
+    ) -> dict[str, float | int]:
+        """Compute minimal horizontal 1-row tile layout across stage X limits [x_min, x_max] (B / A)."""
+        x0, x1 = sorted((float(x_min_um), float(x_max_um)))
+        fov_x, fov_y = ScatterStitcher._stage_axis_fov_um(calibration)
+        if fov_x <= 0.0 or fov_y <= 0.0:
+            raise ValueError("CalibrationModel has non-positive FOV.")
+        ov = max(0.0, min(0.9, float(overlap_ratio)))
+        span_x = x1 - x0
+        step_max = fov_x * (1.0 - ov)
+
+        cx_px = 0.5 * calibration.image_width_px
+        cy_px = 0.5 * calibration.image_height_px
+        offset_x, _ = calibration.pixel_to_stage_um(cx_px, cy_px, 0.0, 0.0)
+
+        if span_x <= fov_x:
+            sx_mid = min(x1, max(x0, 0.5 * (x0 + x1) - offset_x))
+            sx_lo = sx_mid
+            sx_hi = sx_mid
+            nx = 1
+            eff_step_x = 0.0
+            actual_ov = 0.0
+        else:
+            sx_lo = min(x1, max(x0, x0 + 0.5 * fov_x - offset_x))
+            sx_hi = min(x1, max(x0, x1 - 0.5 * fov_x - offset_x))
+            if sx_lo > sx_hi:
+                sx_mid = min(x1, max(x0, 0.5 * (x0 + x1) - offset_x))
+                sx_lo = sx_mid
+                sx_hi = sx_mid
+            travel_span = sx_hi - sx_lo
+            if travel_span <= 1e-9:
+                nx = 1
+                eff_step_x = 0.0
+                actual_ov = 0.0
+            else:
+                nx = int(math.ceil(travel_span / step_max)) + 1
+                eff_step_x = travel_span / (nx - 1)
+                actual_ov = max(0.0, 1.0 - eff_step_x / fov_x)
+
+        return {
+            "nx": nx,
+            "ny": 1,
+            "total_tiles": nx,
+            "fov_x_um": fov_x,
+            "fov_y_um": fov_y,
+            "span_x_um": span_x,
+            "raw_ratio": span_x / fov_x,
+            "sx_lo_um": sx_lo,
+            "sx_hi_um": sx_hi,
+            "step_x_um": eff_step_x,
+            "actual_overlap_ratio": actual_ov,
+        }
+
+    @staticmethod
+    def compute_stage_limit_x_strip(
+        x_min_um: float,
+        x_max_um: float,
+        y_um: float,
+        calibration: CalibrationModel,
+        overlap_ratio: float = 0.05,
+        current_x_um: float | None = None,
+    ) -> list[StagePoint]:
+        """Generate a 1-row horizontal panorama strip covering [x_min, x_max] at fixed stage Y.
+
+        Starts from whichever end (sx_lo or sx_hi) is closer to ``current_x_um`` to minimize travel.
+        Every returned stage position is guaranteed to lie within [x_min_um, x_max_um].
+        """
+        if not (0.0 <= overlap_ratio < 1.0):
+            raise ValueError(f"overlap_ratio must be in [0, 1), got {overlap_ratio}")
+        layout = ScatterStitcher.estimate_stage_limit_x_layout(
+            x_min_um, x_max_um, calibration, overlap_ratio=overlap_ratio
+        )
+        nx = int(layout["nx"])
+        sx_lo = float(layout["sx_lo_um"])
+        sx_hi = float(layout["sx_hi_um"])
+        if nx <= 1:
+            xs = [sx_lo]
+        else:
+            xs = [float(v) for v in np.linspace(sx_lo, sx_hi, nx)]
+            if current_x_um is not None and abs(float(current_x_um) - sx_hi) < abs(float(current_x_um) - sx_lo):
+                xs.reverse()
+        y_fixed = float(y_um)
+        return [StagePoint(x_um=x, y_um=y_fixed) for x in xs]
 
     @staticmethod
     def compute_adjacent_tile_grid(
@@ -216,9 +305,28 @@ class ScatterStitcher:
 
         map_w = max(1, int(math.ceil((x_max_um - x_min_um) / um_per_px)) + 1)
         map_h = max(1, int(math.ceil((y_max_um - y_min_um) / um_per_px)) + 1)
+        if map_w * map_h > _TARGET_STITCH_PIXELS:
+            # Automatically downscale very large panoramas (e.g. high-mag 30mm strip) while preserving exact stage coords
+            scale_up = math.sqrt((map_w * map_h) / float(_TARGET_STITCH_PIXELS))
+            um_per_px *= scale_up
+            a_mat = m / um_per_px
+            map_w = max(1, int(math.ceil((x_max_um - x_min_um) / um_per_px)) + 1)
+            map_h = max(1, int(math.ceil((y_max_um - y_min_um) / um_per_px)) + 1)
+        if map_w * map_h > _MAX_STITCH_PIXELS:
+            raise ValueError(
+                f"Stitched map size {map_w}x{map_h} exceeds safety limit ({_MAX_STITCH_PIXELS} px); "
+                f"check calibration um_per_px={um_per_px:.6g}."
+            )
 
-        accum_num = np.zeros((map_h, map_w), dtype=np.float64)
-        accum_den = np.zeros((map_h, map_w), dtype=np.float64)
+        bit_depths = [
+            int(getattr(f, "bit_depth", 16))
+            for f in frames
+            if getattr(f, "bit_depth", None) is not None
+        ]
+        map_bit_depth = min(bit_depths) if bit_depths else 16
+
+        accum_num = np.zeros((map_h, map_w), dtype=np.float32)
+        accum_den = np.zeros((map_h, map_w), dtype=np.float32)
         weight_cache: dict[tuple[int, int], np.ndarray] = {}
 
         for frame in frames:
@@ -254,11 +362,47 @@ class ScatterStitcher:
             if roi_w <= 0 or roi_h <= 0:
                 continue
 
+            # Fast non-overlapping axis-aligned copy path (avoids heavy warpAffine when overlap=0% & unrotated)
+            is_overlap = bool(np.any(accum_den[my0:my1, mx0:mx1] > 1e-6))
+            is_axis_aligned_unit = (
+                abs(a_mat[0, 1]) < 1e-5
+                and abs(a_mat[1, 0]) < 1e-5
+                and abs(abs(a_mat[0, 0]) - 1.0) < 1e-4
+                and abs(abs(a_mat[1, 1]) - 1.0) < 1e-4
+            )
+            if not is_overlap and is_axis_aligned_unit:
+                img_f32 = img.astype(np.float32, copy=False)
+                aligned = img_f32
+                if a_mat[0, 0] < 0.0 and a_mat[1, 1] < 0.0:
+                    aligned = cv2.flip(aligned, -1)
+                elif a_mat[0, 0] < 0.0:
+                    aligned = cv2.flip(aligned, 1)
+                elif a_mat[1, 1] < 0.0:
+                    aligned = cv2.flip(aligned, 0)
+                x_dst0 = int(round(float(corners_map[:, 0].min())))
+                y_dst0 = int(round(float(corners_map[:, 1].min())))
+                dx0 = max(0, x_dst0)
+                dy0 = max(0, y_dst0)
+                dx1 = min(map_w, x_dst0 + w)
+                dy1 = min(map_h, y_dst0 + h)
+                sx0 = dx0 - x_dst0
+                sy0 = dy0 - y_dst0
+                sx1 = sx0 + (dx1 - dx0)
+                sy1 = sy0 + (dy1 - dy0)
+                if dx1 > dx0 and dy1 > dy0:
+                    w_slice = weight[sy0:sy1, sx0:sx1]
+                    accum_num[dy0:dy1, dx0:dx1] += aligned[sy0:sy1, sx0:sx1] * w_slice
+                    accum_den[dy0:dy1, dx0:dx1] += w_slice
+                continue
+
             # Fine anti-ghosting registration on overlapping region when previous tiles already exist
+            img_f32 = img.astype(np.float32, copy=False)
             reg_dx = 0.0
             reg_dy = 0.0
-            if np.any(accum_den[my0:my1, mx0:mx1] > 1e-6):
-                warp_probe = np.array(
+            probe_img: np.ndarray | None = None
+            probe_warp: np.ndarray | None = None
+            if is_overlap:
+                probe_warp = np.array(
                     [
                         [a_mat[0, 0], a_mat[0, 1], t_x - mx0],
                         [a_mat[1, 0], a_mat[1, 1], t_y - my0],
@@ -266,8 +410,8 @@ class ScatterStitcher:
                     dtype=np.float64,
                 )
                 probe_img = cv2.warpAffine(
-                    img.astype(np.float32),
-                    warp_probe,
+                    img_f32,
+                    probe_warp,
                     (roi_w, roi_h),
                     flags=cv2.INTER_LINEAR,
                     borderMode=cv2.BORDER_CONSTANT,
@@ -276,7 +420,7 @@ class ScatterStitcher:
                 probe_mask = (
                     cv2.warpAffine(
                         np.ones((h, w), dtype=np.float32),
-                        warp_probe,
+                        probe_warp,
                         (roi_w, roi_h),
                         flags=cv2.INTER_NEAREST,
                         borderMode=cv2.BORDER_CONSTANT,
@@ -287,61 +431,102 @@ class ScatterStitcher:
                 ov_mask = probe_mask & (accum_den[my0:my1, mx0:mx1] > 1e-6)
                 ov_ys, ov_xs = np.nonzero(ov_mask)
                 if ov_ys.size >= 400:
-                    oy0, oy1 = int(ov_ys.min()), int(ov_ys.max()) + 1
-                    ox0, ox1 = int(ov_xs.min()), int(ov_xs.max()) + 1
+                    raw_oy0, raw_oy1 = int(ov_ys.min()), int(ov_ys.max()) + 1
+                    raw_ox0, raw_ox1 = int(ov_xs.min()), int(ov_xs.max()) + 1
+                    # Trim 1 px from overlap bounding edges so warpAffine zero-padding never triggers false shifts
+                    oy0, oy1 = raw_oy0 + 1, raw_oy1 - 1
+                    ox0, ox1 = raw_ox0 + 1, raw_ox1 - 1
                     if (oy1 - oy0) >= 24 and (ox1 - ox0) >= 24:
-                        ref_patch = np.zeros((oy1 - oy0, ox1 - ox0), dtype=np.float64)
                         sub_den = accum_den[my0 + oy0 : my0 + oy1, mx0 + ox0 : mx0 + ox1]
                         sub_num = accum_num[my0 + oy0 : my0 + oy1, mx0 + ox0 : mx0 + ox1]
                         sub_valid = sub_den > 1e-6
-                        ref_patch[sub_valid] = sub_num[sub_valid] / sub_den[sub_valid]
-                        mov_patch = probe_img[oy0:oy1, ox0:ox1].astype(np.float64)
-                        if float(np.std(ref_patch)) > 2.0 and float(np.std(mov_patch)) > 2.0:
-                            from src.vision.auto_calibrator import AutoPixelCalibrator
+                        if bool(np.all(sub_valid)) and bool(np.all(probe_mask[oy0:oy1, ox0:ox1])):
+                            ref_patch = sub_num / sub_den
+                            mov_patch = probe_img[oy0:oy1, ox0:ox1]
+                            # Require genuine high-SNR signal (not pure background shot noise) in both overlap patches
+                            ref_med = float(np.median(ref_patch))
+                            mov_med = float(np.median(mov_patch))
+                            ref_mad = 1.4826 * float(np.median(np.abs(ref_patch - np.float32(ref_med))))
+                            mov_mad = 1.4826 * float(np.median(np.abs(mov_patch - np.float32(mov_med))))
+                            ref_snr_ok = (float(np.max(ref_patch)) - ref_med) > max(6.0 * ref_mad, 15.0)
+                            mov_snr_ok = (float(np.max(mov_patch)) - mov_med) > max(6.0 * mov_mad, 15.0)
+                            if ref_snr_ok and mov_snr_ok:
+                                from src.vision.auto_calibrator import AutoPixelCalibrator
 
-                            (sdx, sdy), resp = AutoPixelCalibrator.measure_pixel_shift(mov_patch, ref_patch)
-                            max_corr = min(30.0, 0.20 * min(ox1 - ox0, oy1 - oy0))
-                            if resp >= 0.50 and math.hypot(sdx, sdy) <= max_corr:
-                                reg_dx = float(sdx)
-                                reg_dy = float(sdy)
+                                ov_bg_sigma = min(35.0, max(4.0, 0.25 * float(min(mov_patch.shape[:2]))))
+                                (sdx, sdy), resp = AutoPixelCalibrator.measure_overlap_shift(
+                                    mov_patch, ref_patch, bg_sigma_px=ov_bg_sigma
+                                )
+                                max_corr = min(30.0, 0.22 * min(raw_ox1 - raw_ox0, raw_oy1 - raw_oy0))
+                                if resp >= 0.50 and math.hypot(sdx, sdy) <= max_corr:
+                                    reg_dx = float(sdx)
+                                    reg_dy = float(sdy)
 
-            warp_mat = np.array(
-                [
-                    [a_mat[0, 0], a_mat[0, 1], t_x - mx0 + reg_dx],
-                    [a_mat[1, 0], a_mat[1, 1], t_y - my0 + reg_dy],
-                ],
-                dtype=np.float64,
-            )
+            # Reuse probe_img when zero drift so each overlapping tile is only image-warped once
+            if probe_img is not None and probe_warp is not None and reg_dx == 0.0 and reg_dy == 0.0:
+                warped_den = cv2.warpAffine(
+                    weight,
+                    probe_warp,
+                    (roi_w, roi_h),
+                    flags=cv2.INTER_LINEAR,
+                    borderMode=cv2.BORDER_CONSTANT,
+                    borderValue=0.0,
+                )
+                warped_num = probe_img * warped_den
+            else:
+                # Expand ROI for anti-ghosting shift so edge pixels are not clipped inside the precomputed box
+                if reg_dx != 0.0 or reg_dy != 0.0:
+                    shifted_corners = corners_map + np.array([reg_dx, reg_dy], dtype=np.float64)
+                    mx0 = max(0, int(math.floor(float(shifted_corners[:, 0].min()))) - 1)
+                    mx1 = min(map_w, int(math.ceil(float(shifted_corners[:, 0].max()))) + 2)
+                    my0 = max(0, int(math.floor(float(shifted_corners[:, 1].min()))) - 1)
+                    my1 = min(map_h, int(math.ceil(float(shifted_corners[:, 1].max()))) + 2)
+                    roi_w = mx1 - mx0
+                    roi_h = my1 - my0
+                    if roi_w <= 0 or roi_h <= 0:
+                        continue
 
-            weighted_img = img.astype(np.float32) * weight
-            warped_num = cv2.warpAffine(
-                weighted_img,
-                warp_mat,
-                (roi_w, roi_h),
-                flags=cv2.INTER_LINEAR,
-                borderMode=cv2.BORDER_CONSTANT,
-                borderValue=0.0,
-            )
-            warped_den = cv2.warpAffine(
-                weight,
-                warp_mat,
-                (roi_w, roi_h),
-                flags=cv2.INTER_LINEAR,
-                borderMode=cv2.BORDER_CONSTANT,
-                borderValue=0.0,
-            )
+                warp_mat = np.array(
+                    [
+                        [a_mat[0, 0], a_mat[0, 1], t_x - mx0 + reg_dx],
+                        [a_mat[1, 0], a_mat[1, 1], t_y - my0 + reg_dy],
+                    ],
+                    dtype=np.float64,
+                )
+
+                weighted_img = img_f32 * weight
+                warped_num = cv2.warpAffine(
+                    weighted_img,
+                    warp_mat,
+                    (roi_w, roi_h),
+                    flags=cv2.INTER_LINEAR,
+                    borderMode=cv2.BORDER_CONSTANT,
+                    borderValue=0.0,
+                )
+                warped_den = cv2.warpAffine(
+                    weight,
+                    warp_mat,
+                    (roi_w, roi_h),
+                    flags=cv2.INTER_LINEAR,
+                    borderMode=cv2.BORDER_CONSTANT,
+                    borderValue=0.0,
+                )
 
             accum_num[my0:my1, mx0:mx1] += warped_num
             accum_den[my0:my1, mx0:mx1] += warped_den
 
         valid = accum_den > 1e-6
-        stitched = np.zeros((map_h, map_w), dtype=np.float64)
         if np.any(valid):
-            stitched[valid] = accum_num[valid] / accum_den[valid]
+            np.divide(accum_num, accum_den, out=accum_num, where=valid)
             if not np.all(valid):
-                stitched[~valid] = float(np.median(stitched[valid]))
+                valid_vals = accum_num[valid]
+                med_src = valid_vals[::8] if valid_vals.size >= 8192 else valid_vals
+                accum_num[~valid] = np.float32(np.median(med_src))
+        else:
+            accum_num.fill(0.0)
 
-        stitched_u16 = np.clip(np.rint(stitched), 0.0, 65535.0).astype(np.uint16)
+        np.clip(accum_num, 0.0, 65535.0, out=accum_num)
+        stitched_u16 = np.rint(accum_num).astype(np.uint16)
 
         return StitchedMap(
             image=stitched_u16,
@@ -352,7 +537,106 @@ class ScatterStitcher:
             um_per_px=um_per_px,
             tile_count=len(frames),
             mode="red_scatter",
+            bit_depth=map_bit_depth,
         )
+
+    @staticmethod
+    def estimate_horizontal_fiber_band(
+        img: np.ndarray,
+        half_px: int = 120,
+        hint_y: float | None = None,
+    ) -> tuple[int, int]:
+        """Locate the horizontal nanofiber strip [y0, y1) in <1 ms via row-wise signal projection."""
+        h, w = img.shape[:2]
+        half = max(24, int(half_px))
+        if h <= 2 * half + 16:
+            return (0, h)
+        sub = img[:, ::4].astype(np.float32, copy=False) if w >= 16 else img.astype(np.float32, copy=False)
+        med = float(np.median(sub[::4, :] if sub.shape[0] >= 16 else sub))
+        excess = np.maximum(sub - np.float32(med), 0.0)
+        # Robust per-row fiber energy: blend 95th percentile and mean so bright spots + faint fiber both stand out
+        row_energy = np.mean(excess, axis=1) + 0.5 * np.percentile(excess, 95.0, axis=1).astype(np.float32)
+        k = min(21, h if (h % 2 == 1) else max(1, h - 1))
+        if k >= 3:
+            kernel = np.ones(k, dtype=np.float32) / float(k)
+            row_smooth = np.convolve(row_energy, kernel, mode="same")
+        else:
+            row_smooth = row_energy
+        peak_val = float(np.max(row_smooth))
+        med_val = float(np.median(row_smooth))
+        if peak_val > med_val + max(1.0, 2.0 * float(np.std(row_smooth))):
+            y_center = int(np.argmax(row_smooth))
+        elif hint_y is not None and math.isfinite(float(hint_y)):
+            y_center = int(round(float(hint_y)))
+        else:
+            y_center = h // 2
+        y_center = max(0, min(h - 1, y_center))
+        y0 = max(0, y_center - half)
+        y1 = min(h, y_center + half)
+        return (y0, y1)
+
+    @staticmethod
+    def _estimate_fiber_centerline(
+        img_f: np.ndarray,
+        half_px: int,
+        hint_y: float | None = None,
+    ) -> tuple[int, int, float, float]:
+        """Track horizontal (or gently tilted) fiber centerline y(x) = slope * x + intercept across wide panoramas."""
+        h, w = img_f.shape[:2]
+        half = max(24, int(half_px))
+        if w <= 2048 or h <= 2 * half + 16:
+            y0, y1 = ScatterStitcher.estimate_horizontal_fiber_band(img_f, half_px=half, hint_y=hint_y)
+            return (y0, y1, 0.0, 0.5 * (y0 + y1))
+
+        chunk_w = 1280
+        xs_c: list[float] = []
+        ys_c: list[float] = []
+        for x0 in range(0, w, chunk_w):
+            x1 = min(w, x0 + chunk_w)
+            if x1 - x0 < 128:
+                continue
+            sub_col = img_f[:, x0:x1]
+            sub = sub_col[:, ::4]
+            med = float(np.median(sub[::4, :] if sub.shape[0] >= 16 else sub))
+            excess = np.maximum(sub - np.float32(med), 0.0)
+            row_energy = np.mean(excess, axis=1) + 0.5 * np.percentile(excess, 95.0, axis=1).astype(np.float32)
+            k = min(21, h if (h % 2 == 1) else max(1, h - 1))
+            if k >= 3:
+                row_smooth = np.convolve(row_energy, np.ones(k, dtype=np.float32) / float(k), mode="same")
+            else:
+                row_smooth = row_energy
+            if float(np.max(row_smooth)) > float(np.median(row_smooth)) + max(1.0, 2.0 * float(np.std(row_smooth))):
+                xs_c.append(0.5 * (x0 + x1))
+                ys_c.append(float(np.argmax(row_smooth)))
+
+        if len(xs_c) >= 2:
+            xa = np.asarray(xs_c, dtype=np.float64)
+            ya = np.asarray(ys_c, dtype=np.float64)
+            # Robust median-trimmed linear fit so isolated bright dust in one tile cannot tilt the fiber line
+            ymed = float(np.median(ya))
+            ymad = max(20.0, 1.4826 * float(np.median(np.abs(ya - ymed))))
+            inliers = np.abs(ya - ymed) <= max(2.5 * ymad, float(half))
+            if int(np.count_nonzero(inliers)) >= 2:
+                slope, intercept = np.polyfit(xa[inliers], ya[inliers], 1)
+                slope = float(slope)
+                intercept = float(intercept)
+            else:
+                slope = 0.0
+                intercept = ymed
+        elif len(xs_c) == 1:
+            slope = 0.0
+            intercept = ys_c[0]
+        else:
+            slope = 0.0
+            intercept = float(hint_y) if (hint_y is not None and math.isfinite(float(hint_y))) else 0.5 * h
+
+        y_left = intercept
+        y_right = slope * float(w - 1) + intercept
+        y0 = max(0, int(math.floor(min(y_left, y_right))) - half)
+        y1 = min(h, int(math.ceil(max(y_left, y_right))) + half)
+        if y1 <= y0:
+            y0, y1 = 0, h
+        return (y0, y1, slope, intercept)
 
     @staticmethod
     def _refine_spot_gaussian(
@@ -360,9 +644,16 @@ class ScatterStitcher:
         py: int,
         px: int,
         um_per_px: float,
+        global_bg_med: float | None = None,
+        global_bg_sigma: float | None = None,
     ) -> tuple[float, float, float, float]:
+        """Fast analytical 2D sub-pixel centroid + Gaussian-width refinement (~0.03 ms/spot).
+
+        When a wide/saturated blob fills the small local patch border, expands adaptively and
+        computes the centroid/amplitude over the connected component referenced to global_bg_med.
+        """
         h, w = img.shape
-        r_px = max(6, int(round(3.5 / um_per_px)))
+        r_px = max(5, min(20, int(round(3.0 / um_per_px))))
         y0 = max(0, py - r_px)
         y1 = min(h, py + r_px + 1)
         x0 = max(0, px - r_px)
@@ -379,75 +670,89 @@ class ScatterStitcher:
         else:
             bg0 = float(np.min(patch))
 
-        sub = np.maximum(patch - bg0, 0.0)
+        # Wide / saturated blob detection: patch border is elevated above global background
+        if (
+            global_bg_med is not None
+            and global_bg_sigma is not None
+            and bg0 > global_bg_med + max(3.0 * global_bg_sigma, 1.5)
+        ):
+            wide_r = min(120, max(r_px * 4, 64))
+            wy0 = max(0, py - wide_r)
+            wy1 = min(h, py + wide_r + 1)
+            wx0 = max(0, px - wide_r)
+            wx1 = min(w, px + wide_r + 1)
+            wpatch = img[wy0:wy1, wx0:wx1]
+            # Confirm intensity actually decays outward (so compact spots on flat fiber ridges keep local bg0)
+            w_border = (
+                np.concatenate([wpatch[0, :], wpatch[-1, :], wpatch[1:-1, 0], wpatch[1:-1, -1]])
+                if (wpatch.shape[0] >= 3 and wpatch.shape[1] >= 3)
+                else wpatch.ravel()
+            )
+            bg_wide = float(np.median(w_border))
+            if bg_wide < bg0 - 0.5:
+                eff_bg = max(float(global_bg_med), bg_wide)
+                wsub = np.maximum(wpatch - np.float32(eff_bg), 0.0)
+                wamp = float(wsub.max())
+                if wamp > 0.0:
+                    thr = np.float32(max(0.35 * wamp, 3.0 * global_bg_sigma))
+                    wmask = (wsub >= thr).astype(np.uint8)
+                    n_cc, labels = cv2.connectedComponents(wmask)
+                    if n_cc > 1:
+                        ly = max(0, min(wmask.shape[0] - 1, py - wy0))
+                        lx = max(0, min(wmask.shape[1] - 1, px - wx0))
+                        lbl = int(labels[ly, lx])
+                        comp = (labels == lbl) if lbl > 0 else (wmask > 0)
+                        ys_c, xs_c = np.nonzero(comp)
+                        if ys_c.size > 0:
+                            wts = wsub[ys_c, xs_c].astype(np.float64, copy=False)
+                            w_sum = float(wts.sum())
+                            if w_sum > 0.0:
+                                xs_abs = xs_c.astype(np.float64) + float(wx0)
+                                ys_abs = ys_c.astype(np.float64) + float(wy0)
+                                cx_w = float(np.dot(xs_abs, wts) / w_sum)
+                                cy_w = float(np.dot(ys_abs, wts) / w_sum)
+                                vx = float(np.dot((xs_abs - cx_w) ** 2, wts) / w_sum)
+                                vy = float(np.dot((ys_abs - cy_w) ** 2, wts) / w_sum)
+                                sig_w = float(max(math.sqrt(max(0.5 * (vx + vy) * 1.38, 0.5)), 0.7))
+                                amp_w = float(wsub[ys_c, xs_c].max())
+                                return (cx_w, cy_w, amp_w, sig_w)
+
+        sub = np.maximum(patch - np.float32(bg0), 0.0)
         amp0 = float(sub.max())
         if amp0 <= 0.0:
             return (float(px), float(py), 0.0, max(1.0, 1.0 / um_per_px))
 
-        yy_local, xx_local = np.mgrid[y0:y1, x0:x1]
-        xx_flat = xx_local.ravel().astype(np.float64)
-        yy_flat = yy_local.ravel().astype(np.float64)
-        z_flat = patch.ravel().astype(np.float64)
-
-        mask = sub >= (0.20 * amp0)
-        weights = sub[mask]
+        # Thresholded intensity-weighted centroid in local window around peak
+        mask = sub >= np.float32(0.25 * amp0)
+        ys_m, xs_m = np.nonzero(mask)
+        weights = sub[ys_m, xs_m].astype(np.float64, copy=False)
         w_sum = float(weights.sum())
         if w_sum > 0.0:
-            cx0 = float((xx_local[mask] * weights).sum() / w_sum)
-            cy0 = float((yy_local[mask] * weights).sum() / w_sum)
-            var_x = float((((xx_local[mask] - cx0) ** 2) * weights).sum() / w_sum)
-            var_y = float((((yy_local[mask] - cy0) ** 2) * weights).sum() / w_sum)
-            sigma0 = float(np.clip(math.sqrt(max(0.5 * (var_x + var_y), 0.5)), 0.8, r_px))
+            xs_abs = xs_m.astype(np.float64) + float(x0)
+            ys_abs = ys_m.astype(np.float64) + float(y0)
+            cx0 = float(np.dot(xs_abs, weights) / w_sum)
+            cy0 = float(np.dot(ys_abs, weights) / w_sum)
+            var_x = float(np.dot((xs_abs - cx0) ** 2, weights) / w_sum)
+            var_y = float(np.dot((ys_abs - cy0) ** 2, weights) / w_sum)
+            # Compensate variance truncation at 25% threshold (~1.38x for 2D Gaussian)
+            sigma0 = float(np.clip(math.sqrt(max(0.5 * (var_x + var_y) * 1.38, 0.5)), 0.7, float(r_px)))
         else:
             cx0, cy0 = float(px), float(py)
             sigma0 = max(1.0, 1.0 / um_per_px)
 
-        def residuals(p: np.ndarray) -> np.ndarray:
-            amp, x_c, y_c, sig, bg = p
-            dx = xx_flat - x_c
-            dy = yy_flat - y_c
-            r2 = dx * dx + dy * dy
-            e = np.exp(-0.5 * r2 / (sig * sig))
-            return amp * e + bg - z_flat
-
-        def jacobian(p: np.ndarray) -> np.ndarray:
-            amp, x_c, y_c, sig, _ = p
-            dx = xx_flat - x_c
-            dy = yy_flat - y_c
-            r2 = dx * dx + dy * dy
-            inv_s2 = 1.0 / (sig * sig)
-            e = np.exp(-0.5 * r2 * inv_s2)
-            ae = amp * e
-            jac = np.empty((xx_flat.size, 5), dtype=np.float64)
-            jac[:, 0] = e
-            jac[:, 1] = ae * dx * inv_s2
-            jac[:, 2] = ae * dy * inv_s2
-            jac[:, 3] = ae * r2 * (inv_s2 / sig)
-            jac[:, 4] = 1.0
-            return jac
-
-        p0 = np.array([amp0, cx0, cy0, sigma0, bg0], dtype=np.float64)
-        lower = np.array([0.0, float(x0), float(y0), 0.5, -np.inf], dtype=np.float64)
-        upper = np.array(
-            [amp0 * 3.0 + 1.0, float(x1 - 1), float(y1 - 1), float(r_px * 2.0), np.inf],
-            dtype=np.float64,
-        )
-
-        try:
-            res = least_squares(
-                residuals,
-                p0,
-                jac=jacobian,
-                bounds=(lower, upper),
-                max_nfev=40,
-            )
-            if res.success or res.cost < 0.5 * float(np.sum(residuals(p0) ** 2)):
-                amp_fit, cx_fit, cy_fit, sig_fit, _ = res.x
-                return (float(cx_fit), float(cy_fit), float(amp_fit), float(sig_fit))
-        except Exception:
-            pass
-
         return (cx0, cy0, amp0, sigma0)
+
+    @staticmethod
+    def _fast_gaussian_blur(img_f: np.ndarray, sigma_px: float) -> np.ndarray:
+        """Use 4x-downsampled OpenCV C++ GaussianBlur for wide kernels (sigma >= 6 px)."""
+        h, w = img_f.shape[:2]
+        if sigma_px >= 6.0 and h >= 32 and w >= 32:
+            dw = max(8, w // 4)
+            dh = max(8, h // 4)
+            small = cv2.resize(img_f, (dw, dh), interpolation=cv2.INTER_AREA)
+            blurred = cv2.GaussianBlur(small, (0, 0), sigma_px * 0.25, borderType=cv2.BORDER_REFLECT)
+            return cv2.resize(blurred, (w, h), interpolation=cv2.INTER_LINEAR)
+        return cv2.GaussianBlur(img_f, (0, 0), sigma_px, borderType=cv2.BORDER_REFLECT)
 
     @staticmethod
     def detect_scatter_spots(
@@ -455,6 +760,10 @@ class ScatterStitcher:
         sigma_threshold: float = 5.0,
         min_separation_um: float = 3.0,
         max_spots: int = 50,
+        fiber_band_only: bool = False,
+        fiber_band_half_px: int = 120,
+        fiber_y_hint_px: float | None = None,
+        sort_by_x: bool = False,
     ) -> list[ScatterSpot]:
         if max_spots <= 0:
             return []
@@ -462,88 +771,179 @@ class ScatterStitcher:
         img = stitched_map.image
         if img.ndim == 3:
             img = img.mean(axis=2)
-        img_f = img.astype(np.float64, copy=False)
+        img_f = img.astype(np.float32, copy=False)
         if img_f.size == 0:
             return []
 
         um_per_px = float(stitched_map.um_per_px)
-        bg_med = float(np.median(img_f))
-        bg_mad = float(np.median(np.abs(img_f - bg_med)))
+        if not math.isfinite(um_per_px) or um_per_px <= 0.0:
+            raise ValueError(f"StitchedMap um_per_px must be positive and finite, got {stitched_map.um_per_px}.")
+
+        y_off = 0
+        fiber_line: tuple[float, float] | None = None
+        work = img_f
+        if fiber_band_only:
+            y0_band, y1_band, f_slope, f_intercept = ScatterStitcher._estimate_fiber_centerline(
+                img_f, half_px=fiber_band_half_px, hint_y=fiber_y_hint_px
+            )
+            y_off = y0_band
+            work = img_f[y0_band:y1_band, :]
+            if img_f.shape[1] > 2048:
+                fiber_line = (f_slope, f_intercept)
+
+        wh, ww = work.shape[:2]
+        sample = work[::4, ::4] if (wh >= 32 and ww >= 32) else work
+        bg_med = float(np.median(sample))
+        bg_mad = float(np.median(np.abs(sample - np.float32(bg_med))))
         bg_sigma = 1.4826 * bg_mad
         if bg_sigma < 1e-6:
-            bg_sigma = float(np.std(img_f))
-        bg_sub = img_f - bg_med
-
+            # Never fall back to global std(): a single bright spot inflates it 50x while dark noise collapses it to ~0.08 ADU
+            q75, q25 = np.percentile(sample, [75.0, 25.0])
+            iqr = float(q75 - q25)
+            clipped = sample[np.abs(sample - np.float32(bg_med)) <= np.float32(max(4.0, 3.0 * iqr))]
+            bg_sigma = float(np.std(clipped)) if clipped.size > 0 else 0.0
+        is_int_camera = np.issubdtype(img.dtype, np.integer)
+        map_bit_depth = int(getattr(stitched_map, "bit_depth", 16) or 16)
+        if is_int_camera or map_bit_depth <= 8:
+            bg_sigma = max(bg_sigma, 0.5)
+        raw_bg_sub = work - np.float32(bg_med)
+        bg_sub = raw_bg_sub
         sigma_small_px = max(1.0, 0.35 / um_per_px)
         sigma_large_px = max(sigma_small_px * 5.0, 4.0 / um_per_px)
-        dog = gaussian_filter(bg_sub, sigma=sigma_small_px) - gaussian_filter(
-            bg_sub, sigma=sigma_large_px
-        )
+        ridge_subtracted = False
+        if fiber_band_only and ww >= 64:
+            # Subtract local 1D horizontal ridge background (ksize_y=1) so even gently tilted glowing fibers vanish
+            # while compact point QDs retain >85% peak amplitude.
+            ridge_sigma = max(24.0, 2.5 * sigma_large_px)
+            dw = max(16, ww // 4)
+            row_small = cv2.resize(bg_sub, (dw, wh), interpolation=cv2.INTER_AREA)
+            kx_half = max(3, int(math.ceil(3.0 * ridge_sigma * 0.25)))
+            kx = cv2.getGaussianKernel(2 * kx_half + 1, ridge_sigma * 0.25, cv2.CV_32F)
+            ky = np.ones((1, 1), dtype=np.float32)
+            ridge_small = cv2.sepFilter2D(row_small, cv2.CV_32F, kx, ky, borderType=cv2.BORDER_REFLECT)
+            ridge_bg = cv2.resize(ridge_small, (ww, wh), interpolation=cv2.INTER_LINEAR)
+            bg_sub = bg_sub - ridge_bg
+            ridge_subtracted = True
 
-        dog_med = float(np.median(dog))
-        dog_mad = float(np.median(np.abs(dog - dog_med)))
+        small_blur = ScatterStitcher._fast_gaussian_blur(bg_sub, sigma_small_px)
+        large_blur = ScatterStitcher._fast_gaussian_blur(bg_sub, sigma_large_px)
+        dog = small_blur - large_blur
+
+        dog_sample = dog[::4, ::4] if (wh >= 32 and ww >= 32) else dog
+        dog_med = float(np.median(dog_sample))
+        dog_mad = float(np.median(np.abs(dog_sample - np.float32(dog_med))))
         dog_sigma = 1.4826 * dog_mad
         if dog_sigma < 1e-6:
-            dog_sigma = max(float(np.std(dog)), 1e-6)
+            dog_q75, dog_q25 = np.percentile(dog_sample, [75.0, 25.0])
+            dog_iqr = float(dog_q75 - dog_q25)
+            dog_clip = dog_sample[
+                np.abs(dog_sample - np.float32(dog_med)) <= np.float32(max(2.0, 3.0 * dog_iqr))
+            ]
+            dog_sigma = max(float(np.std(dog_clip)) if dog_clip.size > 0 else 0.0, 1e-6)
 
-        dog_threshold = dog_med + float(sigma_threshold) * dog_sigma
+        eff_sigma = float(sigma_threshold)
+        n_pix = int(wh) * int(ww)
+        if eff_sigma >= 3.5 and n_pix > 400_000:
+            # Extreme-value guard: prevents pure Gaussian noise false spots on multi-megapixel panoramas
+            eff_sigma = max(eff_sigma, math.sqrt(2.0 * math.log(float(n_pix))) + 0.35)
+        dog_threshold = dog_med + eff_sigma * dog_sigma
         raw_min_amp = max(float(sigma_threshold) * bg_sigma * 0.5, 1e-3)
+        smooth_min_amp = max(float(sigma_threshold) * bg_sigma * 0.45, 1e-3)
+        if is_int_camera or map_bit_depth <= 8:
+            # Suppress 8-bit/integer dark-frame quantization noise (e.g. 0..3 ADU, dog_max ~ 0.5)
+            # while keeping genuine faint spots (e.g. max=6 / max=9 ADU, dog >= 1.2)
+            dog_threshold = max(dog_threshold, dog_med + 1.2)
+            raw_min_amp = max(raw_min_amp, 3.5)
+            smooth_min_amp = max(smooth_min_amp, 2.0)
 
         min_sep_px = max(5, int(round(min_separation_um / um_per_px)))
         max_filt_size = max(5, min_sep_px)
-        local_max = maximum_filter(dog, size=max_filt_size, mode="nearest")
-        peak_mask = (dog == local_max) & (dog > dog_threshold)
+        kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (max_filt_size, max_filt_size))
+        # Explicit anchor matches scipy.ndimage.maximum_filter origin=0 for both odd and even sizes
+        anchor = (max_filt_size // 2, max_filt_size // 2)
+        local_max = cv2.dilate(dog, kernel, anchor=anchor, borderType=cv2.BORDER_REPLICATE)
+        peak_mask = (dog == local_max) & (dog > np.float32(dog_threshold))
 
         ys, xs = np.nonzero(peak_mask)
         if ys.size == 0:
             return []
+        if fiber_line is not None:
+            f_slope, f_intercept = fiber_line
+            y_expected = f_slope * xs.astype(np.float64) + f_intercept
+            in_band = np.abs((ys.astype(np.float64) + float(y_off)) - y_expected) <= float(max(24, int(fiber_band_half_px)))
+            ys = ys[in_band]
+            xs = xs[in_band]
+            if ys.size == 0:
+                return []
 
         order = np.argsort(dog[ys, xs])[::-1]
         cand_limit = min(int(order.size), max(max_spots * 4, 200))
 
-        refined: list[tuple[float, float, float, float, float, float]] = []
-        for idx in order[:cand_limit]:
-            py = int(ys[idx])
-            px = int(xs[idx])
-            cx, cy, amp, sig_px = ScatterStitcher._refine_spot_gaussian(img_f, py, px, um_per_px)
-            if amp < raw_min_amp:
-                continue
-            sx, sy = stitched_map.map_px_to_stage(cx, cy)
-            fwhm_um = float(_FWHM_FACTOR * sig_px * um_per_px)
-            refined.append((amp, sx, sy, cx, cy, fwhm_um))
-
-        refined.sort(key=lambda item: item[0], reverse=True)
+        # Reuse small_blur for candidate gating; use un-ridge-subtracted raw_smooth for saturated-blob valley merging
+        smooth_profile = small_blur
+        blob_profile = (
+            ScatterStitcher._fast_gaussian_blur(raw_bg_sub, sigma_small_px)
+            if ridge_subtracted
+            else small_blur
+        )
         eff_min_sep_um = max(float(min_separation_um), 5.0 * um_per_px)
         min_sep2 = eff_min_sep_um ** 2
-        smooth_profile = gaussian_filter(img_f, sigma=1.5)
-        h_img, w_img = smooth_profile.shape
+        bright_floor = max(20.0 * bg_sigma, 15.0 if (is_int_camera or map_bit_depth <= 8) else 0.0)
 
         def _shares_bright_blob(x1: float, y1: float, x2: float, y2: float) -> bool:
             """2点間に暗い谷が存在せず同一の飽和・拡散ブロブ上にあるかを判定する。"""
             dist_px = math.hypot(x2 - x1, y2 - y1)
             if dist_px > 120.0:
                 return False
-            ix1 = int(np.clip(round(x1), 0, w_img - 1))
-            iy1 = int(np.clip(round(y1), 0, h_img - 1))
-            ix2 = int(np.clip(round(x2), 0, w_img - 1))
-            iy2 = int(np.clip(round(y2), 0, h_img - 1))
-            p1 = float(smooth_profile[iy1, ix1]) - bg_med
-            p2 = float(smooth_profile[iy2, ix2]) - bg_med
+            ix1 = int(np.clip(round(x1), 0, ww - 1))
+            iy1 = int(np.clip(round(y1), 0, wh - 1))
+            ix2 = int(np.clip(round(x2), 0, ww - 1))
+            iy2 = int(np.clip(round(y2), 0, wh - 1))
+            p1 = float(blob_profile[iy1, ix1])
+            p2 = float(blob_profile[iy2, ix2])
             weaker = min(p1, p2)
             if weaker <= 0.0:
                 return False
             n_pts = max(8, int(math.ceil(dist_px)) + 1)
-            xs_line = np.clip(np.rint(np.linspace(x1, x2, n_pts)).astype(int), 0, w_img - 1)
-            ys_line = np.clip(np.rint(np.linspace(y1, y2, n_pts)).astype(int), 0, h_img - 1)
-            valley = float(np.min(smooth_profile[ys_line, xs_line])) - bg_med
-            return valley >= 0.45 * weaker
+            xs_line = np.clip(np.rint(np.linspace(x1, x2, n_pts)).astype(int), 0, ww - 1)
+            ys_line = np.clip(np.rint(np.linspace(y1, y2, n_pts)).astype(int), 0, wh - 1)
+            valley = float(np.min(blob_profile[ys_line, xs_line]))
+            if valley >= 0.45 * weaker:
+                return True
+            if bright_floor > 0.0 and weaker >= bright_floor and valley >= max(0.30 * weaker, bright_floor):
+                return True
+            return False
 
+        # Refine candidates (fast analytical refinement ~0.03ms each), then sort by peak amplitude
+        refined: list[tuple[float, float, float, float, float, float, float]] = []
+        for idx in order[:cand_limit]:
+            py = int(ys[idx])
+            px = int(xs[idx])
+            if float(smooth_profile[py, px]) < smooth_min_amp:
+                continue
+            cx, cy_local, amp, sig_px = ScatterStitcher._refine_spot_gaussian(
+                work,
+                py,
+                px,
+                um_per_px,
+                global_bg_med=bg_med,
+                global_bg_sigma=bg_sigma,
+            )
+            if amp < raw_min_amp:
+                continue
+            cy_full = cy_local + float(y_off)
+            sx, sy = stitched_map.map_px_to_stage(cx, cy_full)
+            fwhm_um = float(_FWHM_FACTOR * sig_px * um_per_px)
+            refined.append((amp, sx, sy, cx, cy_full, cy_local, fwhm_um))
+
+        refined.sort(key=lambda item: item[0], reverse=True)
         accepted: list[ScatterSpot] = []
-        for amp, sx, sy, cx, cy, fwhm_um in refined:
+        accepted_local_xy: list[tuple[float, float]] = []
+        for amp, sx, sy, cx, cy_full, cy_local, fwhm_um in refined:
             if any(
                 ((sx - sp.stage_x_um) ** 2 + (sy - sp.stage_y_um) ** 2 < min_sep2)
-                or _shares_bright_blob(cx, cy, sp.map_px_x, sp.map_px_y)
-                for sp in accepted
+                or _shares_bright_blob(cx, cy_local, lx, ly)
+                for sp, (lx, ly) in zip(accepted, accepted_local_xy)
             ):
                 continue
             accepted.append(
@@ -552,16 +952,92 @@ class ScatterStitcher:
                     stage_x_um=float(sx),
                     stage_y_um=float(sy),
                     map_px_x=float(cx),
-                    map_px_y=float(cy),
+                    map_px_y=float(cy_full),
                     scatter_intensity=float(amp),
                     fwhm_um=float(fwhm_um),
                     status=SpotStatus.DETECTED,
                 )
             )
+            accepted_local_xy.append((cx, cy_local))
             if len(accepted) >= max_spots:
                 break
 
+        if sort_by_x and len(accepted) > 1:
+            accepted.sort(key=lambda sp: sp.stage_x_um)
+            for new_id, sp in enumerate(accepted, start=1):
+                sp.spot_id = new_id
+
         return accepted
+
+    @staticmethod
+    def detect_spots_in_frame(
+        frame: CameraFrame,
+        calibration: CalibrationModel,
+        *,
+        sigma_threshold: float = 5.0,
+        min_separation_um: float = 3.0,
+        max_spots: int = 50,
+        fiber_band_only: bool = True,
+        fiber_band_half_px: int = 120,
+    ) -> tuple[list[ScatterSpot], tuple[int, int] | None]:
+        """Fast single-frame spot detection directly into FC-401 stage coordinates (~8-15 ms, zero stitching)."""
+        img = frame.image
+        if img.ndim == 3:
+            img = img.mean(axis=2)
+        img_f = img.astype(np.float32, copy=False)
+        h, w = img_f.shape[:2]
+        if h <= 0 or w <= 0:
+            return ([], None)
+
+        um_per_px = float(calibration.um_per_px())
+        if not math.isfinite(um_per_px) or um_per_px <= 0.0:
+            raise ValueError(f"CalibrationModel um_per_px must be positive, got {um_per_px}.")
+
+        band: tuple[int, int] | None = None
+        if fiber_band_only:
+            hint_y = float(calibration.laser_center_px[1])
+            band = ScatterStitcher.estimate_horizontal_fiber_band(img_f, half_px=fiber_band_half_px, hint_y=hint_y)
+
+        # Build a lightweight pixel-indexed map wrapper (zero warp, zero copy) to reuse detection logic
+        pseudo_map = StitchedMap(
+            image=img_f,
+            x_min_um=0.0,
+            x_max_um=(w - 1) * um_per_px,
+            y_min_um=0.0,
+            y_max_um=(h - 1) * um_per_px,
+            um_per_px=um_per_px,
+            tile_count=1,
+            mode="single_frame",
+            bit_depth=int(getattr(frame, "bit_depth", 8 if img.dtype == np.uint8 else 16)),
+        )
+        raw_spots = ScatterStitcher.detect_scatter_spots(
+            pseudo_map,
+            sigma_threshold=sigma_threshold,
+            min_separation_um=min_separation_um,
+            max_spots=max_spots,
+            fiber_band_only=fiber_band_only,
+            fiber_band_half_px=fiber_band_half_px,
+            fiber_y_hint_px=float(calibration.laser_center_px[1]),
+        )
+        # Convert detected camera (u, v) pixels directly to FC-401 stage coordinates via CalibrationModel
+        out_spots: list[ScatterSpot] = []
+        for sp in raw_spots:
+            sx, sy = calibration.pixel_to_stage_um(
+                sp.map_px_x, sp.map_px_y, frame.stage_x_um, frame.stage_y_um
+            )
+            out_spots.append(
+                ScatterSpot(
+                    spot_id=sp.spot_id,
+                    stage_x_um=float(sx),
+                    stage_y_um=float(sy),
+                    map_px_x=float(sp.map_px_x),
+                    map_px_y=float(sp.map_px_y),
+                    scatter_intensity=float(sp.scatter_intensity),
+                    fwhm_um=float(sp.fwhm_um),
+                    status=SpotStatus.DETECTED,
+                )
+            )
+        return (out_spots, band)
 
     @staticmethod
     def calibrate_affine_from_points(

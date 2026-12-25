@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import math
 import sys
 from pathlib import Path
 
@@ -18,10 +19,13 @@ from src.sim_world import VirtualSampleWorld
 def main() -> int:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    if hasattr(sys.stderr, "reconfigure"):
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
     parser = argparse.ArgumentParser(description="QD Single-Photon Finder Headless CLI")
     parser.add_argument("--config", type=Path, default=None, help="Path to config JSON file")
-    parser.add_argument("--sim", action="store_true", help="Force simulation mode on all devices")
-    parser.add_argument("--hardware", action="store_true", help="Use real hardware devices")
+    hw_mode = parser.add_mutually_exclusive_group()
+    hw_mode.add_argument("--sim", action="store_true", help="Force simulation mode on all devices")
+    hw_mode.add_argument("--hardware", action="store_true", help="Use real hardware devices")
     parser.add_argument("--no-dispense", action="store_true", help="Skip Step 1 needle dispensing")
     parser.add_argument("--mode", choices=("cw", "pulsed"), default=None, help="Excitation mode")
     parser.add_argument("--acq-mode", choices=("t2", "histogram"), default=None, help="PicoHarp acquisition mode")
@@ -30,7 +34,21 @@ def main() -> int:
     parser.add_argument("--output", type=Path, default=None, help="Output session root")
     args = parser.parse_args()
 
-    cfg = AppConfig.load(args.config) if args.config else AppConfig()
+    if args.t2_window is not None and (not math.isfinite(args.t2_window) or args.t2_window <= 0.0):
+        print(f"Error: --t2-window must be finite and positive, got {args.t2_window}.", file=sys.stderr)
+        return 2
+    if args.t2_bin is not None and (not math.isfinite(args.t2_bin) or args.t2_bin <= 0.0):
+        print(f"Error: --t2-bin must be finite and positive, got {args.t2_bin}.", file=sys.stderr)
+        return 2
+
+    if args.config is not None:
+        if not args.config.is_file():
+            print(f"Error: Config file not found: {args.config}", file=sys.stderr)
+            return 2
+        cfg = AppConfig.load(args.config)
+    else:
+        local_cfg = Path("config.local.json")
+        cfg = AppConfig.load(local_cfg) if local_cfg.is_file() else AppConfig()
     if args.output is not None:
         cfg.output_root = str(args.output)
     if args.mode is not None:
@@ -53,7 +71,9 @@ def main() -> int:
         cfg.picoharp.simulation = sim_flag
 
     world = VirtualSampleWorld(seed=42)
-    if cfg.stage.simulation and not cfg.workflow.enable_dispense_step:
+    any_sim = cfg.stage.simulation or cfg.camera.simulation or cfg.picoharp.simulation
+    sim_dispensing = cfg.workflow.enable_dispense_step and cfg.dispenser.enabled and cfg.dispenser.simulation
+    if any_sim and not sim_dispensing:
         world.populate_default_sample()
 
     stage = StageFC401(cfg.stage, sim_world=world if cfg.stage.simulation else None, sim_time_scale=0.002)
@@ -61,6 +81,7 @@ def main() -> int:
     cam = ThorCamDriver(cfg.camera, cfg.calibration, sim_world=world if cfg.camera.simulation else None, seed=42)
     ph = PicoHarp300Driver(cfg.picoharp, sim_world=world if cfg.picoharp.simulation else None, sim_time_scale=0.005, seed=42)
 
+    engine: WorkflowEngine | None = None
     try:
         for hw in (stage, disp, cam, ph):
             hw.connect()
@@ -85,6 +106,17 @@ def main() -> int:
                 g2 = sp.g2_result.g2_zero if sp.g2_result else float("nan")
                 print(f"  Spot #{sp.spot_id}: ({sp.best_x_um:.2f}, {sp.best_y_um:.2f}) um | g2(0)={g2:.3f}")
             print(f"Annotated red-marker map saved to: {store.maps_dir / 'annotated_single_photon_map.png'}")
+    except KeyboardInterrupt:
+        print("\nInterrupted — issuing emergency stop.", file=sys.stderr)
+        if engine is not None:
+            engine.request_stop(emergency=True)
+        else:
+            for hw in (stage, disp):
+                try:
+                    hw.stop(emergency=True)
+                except Exception:
+                    pass
+        return 130
     finally:
         for hw in (stage, disp, cam, ph):
             try:

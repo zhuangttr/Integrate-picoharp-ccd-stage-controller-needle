@@ -3,9 +3,12 @@ from __future__ import annotations
 import copy
 import csv
 import dataclasses
+import io
 import json
 import os
+import tempfile
 import threading
+import time
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from datetime import datetime, timezone
 from enum import Enum
@@ -51,15 +54,68 @@ def _to_uint16(image: np.ndarray) -> np.ndarray:
     return np.clip(arr, 0, 65535).astype(np.uint16)
 
 
+def _atomic_replace(tmp_path: Path, dst_path: Path, retries: int = 5) -> None:
+    """Replace dst_path with tmp_path, retrying brief OneDrive/Windows sharing locks."""
+    last_exc: Exception | None = None
+    for attempt in range(max(1, retries)):
+        try:
+            os.replace(tmp_path, dst_path)
+            return
+        except PermissionError as exc:
+            last_exc = exc
+            if attempt + 1 < retries:
+                time.sleep(0.02 * (attempt + 1))
+    try:
+        if tmp_path.exists():
+            tmp_path.unlink()
+    except OSError:
+        pass
+    if last_exc is not None:
+        raise last_exc
+
+
+def _atomic_write_bytes(output_path: Path, payload: bytes) -> Path:
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(output_path.parent),
+        prefix=f".{output_path.name}.",
+        suffix=".tmp",
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(payload)
+            fh.flush()
+        _atomic_replace(tmp_path, output_path)
+    except Exception:
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except OSError:
+            pass
+        raise
+    return output_path
+
+
+def _atomic_write_text(output_path: Path, content: str, encoding: str = "utf-8") -> Path:
+    return _atomic_write_bytes(output_path, content.encode(encoding))
+
+
 def _save_tiff_16bit(image: np.ndarray, output_path: Path) -> Path:
     output_path.parent.mkdir(parents=True, exist_ok=True)
     arr_u16 = _to_uint16(image)
     if cv2 is not None:
-        ok = cv2.imwrite(str(output_path), arr_u16)
+        # Use imencode + Path bytes write so Windows non-ASCII/Japanese paths never get ANSI-mangled by cv2.imwrite
+        ok, buf = cv2.imencode(".tif", arr_u16)
         if ok:
-            return output_path
-    Image.fromarray(arr_u16).save(output_path, format="TIFF")
-    return output_path
+            return _atomic_write_bytes(output_path, buf.tobytes())
+    if arr_u16.ndim != 2:
+        raise RuntimeError(
+            f"Cannot save {arr_u16.ndim}D uint16 TIFF without OpenCV imencode support: {output_path}"
+        )
+    bio = io.BytesIO()
+    Image.fromarray(arr_u16).save(bio, format="TIFF")
+    return _atomic_write_bytes(output_path, bio.getvalue())
 
 
 def _json_safe(obj: Any) -> Any:
@@ -111,17 +167,25 @@ class SessionStore:
     """Asynchronous session storage for maps, per-spot g(2) artifacts, CSVs, and checkpoints."""
 
     def __init__(self, output_root: Path | str, session_name: str | None = None) -> None:
-        name = session_name or f"session_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
         self.output_root = Path(output_root)
+        if session_name:
+            name = session_name
+        else:
+            base = f"session_{datetime.now().strftime('%Y%m%d_%H%M%S_%f')}"
+            name = base
+            suffix = 1
+            while (self.output_root / name).exists():
+                name = f"{base}_{suffix:02d}"
+                suffix += 1
         self.session_dir = self.output_root / name
         self.maps_dir = self.session_dir / "maps"
         self.spots_dir = self.session_dir / "spots"
 
-        self.maps_dir.mkdir(parents=True, exist_ok=True)
-        self.spots_dir.mkdir(parents=True, exist_ok=True)
-
-        self._executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="session_io")
+        # Defer mkdir until first actual artifact write so aborted preflights never leave empty folders
+        # Single worker preserves write ordering and prevents concurrent overwrites on shared map/spot paths
+        self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="session_io")
         self._lock = threading.Lock()
+        self._file_lock = threading.Lock()
         self._futures: list[Future[Any]] = []
         self._closed = False
 
@@ -161,13 +225,27 @@ class SessionStore:
         spots_snapshot = [copy.deepcopy(s) for s in spots]
 
         def _worker() -> tuple[Path, Path]:
+            self.maps_dir.mkdir(parents=True, exist_ok=True)
             tiff_path = _save_tiff_16bit(map_snapshot.image, self.maps_dir / "stitched_map.tif")
-            png_path = render_annotated_map(
-                map_snapshot,
-                spots_snapshot,
-                self.maps_dir / "annotated_single_photon_map.png",
+            png_target = self.maps_dir / "annotated_single_photon_map.png"
+            fd, tmp_name = tempfile.mkstemp(
+                dir=str(self.maps_dir),
+                prefix=".annotated_single_photon_map.",
+                suffix=".png",
             )
-            return tiff_path, png_path
+            os.close(fd)
+            tmp_png = Path(tmp_name)
+            try:
+                render_annotated_map(map_snapshot, spots_snapshot, tmp_png)
+                _atomic_replace(tmp_png, png_target)
+            except Exception:
+                try:
+                    if tmp_png.exists():
+                        tmp_png.unlink()
+                except OSError:
+                    pass
+                raise
+            return tiff_path, png_target
 
         return self._submit(_worker)
 
@@ -185,25 +263,43 @@ class SessionStore:
 
             csv_path = self.spots_dir / f"spot_{spot_snapshot.spot_id:03d}_g2.csv"
             png_path = self.spots_dir / f"spot_{spot_snapshot.spot_id:03d}_g2.png"
+            self.spots_dir.mkdir(parents=True, exist_ok=True)
 
             tau_ns = np.asarray(g2_snapshot.tau_ns, dtype=np.float64)
             g2_vals = np.asarray(g2_snapshot.g2_values, dtype=np.float64)
             g2_fit = np.asarray(g2_snapshot.g2_fit, dtype=np.float64) if g2_snapshot.g2_fit is not None else None
 
-            with csv_path.open("w", encoding="utf-8", newline="") as fh:
-                writer = csv.writer(fh)
-                writer.writerow(["tau_ns", "g2_value", "g2_fit"])
-                for idx in range(len(tau_ns)):
-                    fit_cell = (
-                        f"{float(g2_fit[idx]):.6f}"
-                        if g2_fit is not None and idx < len(g2_fit)
-                        else ""
-                    )
-                    writer.writerow(
-                        [f"{float(tau_ns[idx]):.6f}", f"{float(g2_vals[idx]):.6f}", fit_cell]
-                    )
+            csv_buf = io.StringIO(newline="")
+            writer = csv.writer(csv_buf)
+            writer.writerow(["tau_ns", "g2_value", "g2_fit"])
+            for idx in range(len(tau_ns)):
+                fit_cell = (
+                    f"{float(g2_fit[idx]):.6f}"
+                    if g2_fit is not None and idx < len(g2_fit)
+                    else ""
+                )
+                writer.writerow(
+                    [f"{float(tau_ns[idx]):.6f}", f"{float(g2_vals[idx]):.6f}", fit_cell]
+                )
+            _atomic_write_text(csv_path, csv_buf.getvalue(), encoding="utf-8-sig")
 
-            render_g2_plot(spot_snapshot, g2_snapshot, png_path)
+            fd, tmp_name = tempfile.mkstemp(
+                dir=str(self.spots_dir),
+                prefix=f".spot_{spot_snapshot.spot_id:03d}_g2.",
+                suffix=".png",
+            )
+            os.close(fd)
+            tmp_png = Path(tmp_name)
+            try:
+                render_g2_plot(spot_snapshot, g2_snapshot, tmp_png)
+                _atomic_replace(tmp_png, png_path)
+            except Exception:
+                try:
+                    if tmp_png.exists():
+                        tmp_png.unlink()
+                except OSError:
+                    pass
+                raise
             return csv_path, png_path
 
         return self._submit(_worker)
@@ -212,24 +308,26 @@ class SessionStore:
         all_path = self.session_dir / "all_spots.csv"
         candidates_path = self.session_dir / "single_photon_candidates.csv"
 
-        with all_path.open("w", encoding="utf-8", newline="") as fh:
-            writer = csv.writer(fh)
-            writer.writerow(SUMMARY_CSV_HEADER)
-            for spot in spots:
-                writer.writerow(_spot_summary_row(spot))
+        all_buf = io.StringIO(newline="")
+        all_writer = csv.writer(all_buf)
+        all_writer.writerow(SUMMARY_CSV_HEADER)
+        cand_buf = io.StringIO(newline="")
+        cand_writer = csv.writer(cand_buf)
+        cand_writer.writerow(SUMMARY_CSV_HEADER)
+        for spot in spots:
+            row = _spot_summary_row(spot)
+            all_writer.writerow(row)
+            if spot.status == SpotStatus.SINGLE_PHOTON:
+                cand_writer.writerow(row)
 
-        with candidates_path.open("w", encoding="utf-8", newline="") as fh:
-            writer = csv.writer(fh)
-            writer.writerow(SUMMARY_CSV_HEADER)
-            for spot in spots:
-                if spot.status == SpotStatus.SINGLE_PHOTON:
-                    writer.writerow(_spot_summary_row(spot))
+        with self._file_lock:
+            _atomic_write_text(all_path, all_buf.getvalue(), encoding="utf-8-sig")
+            _atomic_write_text(candidates_path, cand_buf.getvalue(), encoding="utf-8-sig")
 
         return candidates_path
 
     def save_checkpoint(self, spots: Sequence[ScatterSpot], phase: WorkflowPhase) -> Path:
         checkpoint_path = self.session_dir / "checkpoint.json"
-        tmp_path = self.session_dir / "checkpoint.json.tmp"
 
         payload = {
             "schema_version": 1,
@@ -240,11 +338,20 @@ class SessionStore:
             "single_photon_count": sum(1 for s in spots if s.status == SpotStatus.SINGLE_PHOTON),
             "spots": [_json_safe(s.to_dict()) for s in spots],
         }
-
-        with tmp_path.open("w", encoding="utf-8") as fh:
-            json.dump(payload, fh, indent=2, ensure_ascii=False)
-        os.replace(tmp_path, checkpoint_path)
+        serialized = json.dumps(payload, indent=2, ensure_ascii=False)
+        with self._file_lock:
+            _atomic_write_text(checkpoint_path, serialized, encoding="utf-8")
         return checkpoint_path
+
+    def save_error_log(self, message: str, phase: WorkflowPhase | str = "error") -> Path:
+        error_path = self.session_dir / "error.log"
+        phase_str = phase.value if isinstance(phase, Enum) else str(phase)
+        ts = datetime.now(timezone.utc).isoformat()
+        line = f"[{ts}] [{phase_str}] {message}\n"
+        with self._file_lock:
+            prev = error_path.read_text(encoding="utf-8", errors="replace") if error_path.is_file() else ""
+            _atomic_write_text(error_path, prev + line, encoding="utf-8")
+        return error_path
 
     @staticmethod
     def load_checkpoint(path: Path | str) -> dict[str, Any]:
@@ -274,7 +381,7 @@ class SessionStore:
         for fut in done:
             fut.result()
 
-    def close(self) -> None:
+    def close(self, timeout: float = 15.0) -> None:
         with self._lock:
             if self._closed:
                 return
@@ -282,8 +389,24 @@ class SessionStore:
             pending = list(self._futures)
             self._futures.clear()
 
+        timed_out = False
+        first_exc: Exception | None = None
         try:
-            for fut in pending:
-                fut.result(timeout=15.0)
+            if pending:
+                done, not_done = wait(pending, timeout=timeout)
+                if not_done:
+                    timed_out = True
+                    first_exc = TimeoutError(
+                        f"Timed out after {timeout:.1f}s waiting for {len(not_done)} background I/O task(s)."
+                    )
+                for fut in done:
+                    try:
+                        fut.result()
+                    except Exception as exc:
+                        if first_exc is None:
+                            first_exc = exc
         finally:
-            self._executor.shutdown(wait=True)
+            self._executor.shutdown(wait=not timed_out, cancel_futures=timed_out)
+
+        if first_exc is not None:
+            raise first_exc

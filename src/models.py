@@ -110,6 +110,11 @@ class CalibrationModel:
         current_stage_y_um: float,
     ) -> tuple[float, float]:
         m = np.array(self.pixel_to_stage_matrix, dtype=np.float64)
+        det = float(np.linalg.det(m))
+        if not np.isfinite(det) or abs(det) < 1e-18:
+            raise ValueError(
+                f"CalibrationModel pixel_to_stage_matrix is singular or non-finite (det={det:.3e})."
+            )
         inv_m = np.linalg.inv(m)
         dxy = np.array(
             [target_x_um - current_stage_x_um, target_y_um - current_stage_y_um],
@@ -143,16 +148,34 @@ class CalibrationModel:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "CalibrationModel":
-        mat = data.get("pixel_to_stage_matrix", [[0.10, 0.0], [0.0, 0.10]])
-        lc = data.get("laser_center_px", [320.0, 240.0])
+        if data is None:
+            return cls()
+        if not isinstance(data, dict):
+            raise ValueError(
+                f"Calibration config must be a JSON object, got {type(data).__name__}."
+            )
+        raw_mat = data.get("pixel_to_stage_matrix")
+        mat = [[0.10, 0.0], [0.0, 0.10]] if raw_mat is None else raw_mat
+        if (
+            not isinstance(mat, (list, tuple))
+            or len(mat) != 2
+            or not all(isinstance(row, (list, tuple)) and len(row) == 2 for row in mat)
+        ):
+            raise ValueError(f"pixel_to_stage_matrix must be a 2x2 matrix, got {mat!r}.")
+        raw_lc = data.get("laser_center_px")
+        lc = [320.0, 240.0] if raw_lc is None else raw_lc
+        if not isinstance(lc, (list, tuple)) or len(lc) != 2:
+            raise ValueError(f"laser_center_px must be a 2-element sequence, got {lc!r}.")
+        raw_w = data.get("image_width_px")
+        raw_h = data.get("image_height_px")
         return cls(
             laser_center_px=(float(lc[0]), float(lc[1])),
             pixel_to_stage_matrix=(
                 (float(mat[0][0]), float(mat[0][1])),
                 (float(mat[1][0]), float(mat[1][1])),
             ),
-            image_width_px=int(data.get("image_width_px", 640)),
-            image_height_px=int(data.get("image_height_px", 480)),
+            image_width_px=640 if raw_w is None else int(raw_w),
+            image_height_px=480 if raw_h is None else int(raw_h),
         )
 
 
@@ -176,8 +199,11 @@ class StitchedMap:
     um_per_px: float
     tile_count: int = 1
     mode: str = "red_scatter"
+    bit_depth: int = 16
 
     def stage_to_map_px(self, x_um: float, y_um: float) -> tuple[float, float]:
+        if not np.isfinite(self.um_per_px) or self.um_per_px <= 0.0:
+            raise ValueError(f"StitchedMap.um_per_px must be positive and finite, got {self.um_per_px}.")
         px_x = (x_um - self.x_min_um) / self.um_per_px
         px_y = (y_um - self.y_min_um) / self.um_per_px
         return (float(px_x), float(px_y))

@@ -62,6 +62,7 @@ qd_single_photon_finder/
    - `a:w` 送信後に `q:` で `parts[2] == 'K'` を確認してから `g` を送る順序を維持すること（`q:` で目標値は消えないことを実機検証済み）。
    - **ライブカメラ表示タイマー (`MainWindow._on_live_timer_tick`) から FC-401 へ `q:` を送らないこと**（9600 bps 競合・`COMMAND ER` 防止）。
    - デフォルト分解能 **`um_per_pulse = 0.01`**（10 nm/pulse、10x 対物＋`5.2 µm/px` 実測確定値）とソフトリミット **`±15000 µm`** は、別ステージへ換装する場合を除き勝手に `0.05` 等へ戻さないこと。
+   - **FC-401 の `a:w` 最小指令刻みは `5 パルス (= 50 nm)`**: 5 の倍数でないパルス（例: `+p1`, `-p1467011`）を送ると実機が `COMMAND ER (1)` を返すため、`StageFC401._um_to_pulses()` で必ず `pulse_quantum`（`0.01 µm/pulse` 時 `5` パルス）の倍数へ量子化すること。
 
 2. **SC-210 ニードル退避インターロック (`src/drivers/dispenser_sc210.py`, `src/drivers/stage_fc401.py`)**
    - プロトコルは神津精機 STX (`\x02`) フレーム・`38400 bps`・`0.25 µm/pulse`。

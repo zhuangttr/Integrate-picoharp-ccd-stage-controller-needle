@@ -1,55 +1,87 @@
 @echo off
 setlocal
+chcp 65001 >nul
 cd /d "%~dp0"
 
-if "%~1"=="--install" (
-    powershell -ExecutionPolicy Bypass -File "%~dp0install.ps1"
-    exit /b %ERRORLEVEL%
-)
+set "MODE=%~1"
+set "EXTRA_ARGS="
+if not "%~1"=="" call :collect_extra %*
 
-set "PYTHON_EXE="
-if exist "%~dp0.venv\Scripts\python.exe" (
-    set "PYTHON_EXE=%~dp0.venv\Scripts\python.exe"
-) else (
-    where py >nul 2>&1
-    if %ERRORLEVEL%==0 (
-        set "PYTHON_EXE=py -3"
-    ) else (
-        set "PYTHON_EXE=python"
-    )
-)
+if /I "%MODE%"=="--install" goto :do_install
 
-if "%~1"=="--check" (
-    echo [QD Single-Photon Finder] Running environment and driver check...
-    %PYTHON_EXE% check_environment.py
-    exit /b %ERRORLEVEL%
-)
+set "PY_BIN="
+set "PY_ARGS="
+if exist "%~dp0.venv\Scripts\python.exe" goto :use_venv
 
-if "%~1"=="--check-hw" (
-    echo [QD Single-Photon Finder] Running environment + read-only hardware probe...
-    %PYTHON_EXE% check_environment.py --probe-hw
-    exit /b %ERRORLEVEL%
-)
+where py >nul 2>&1
+if errorlevel 1 goto :try_python
+py -3 -c "import sys; raise SystemExit(0 if sys.version_info>=(3,10) else 1)" >nul 2>&1
+if errorlevel 1 goto :try_python
+set "PY_BIN=py"
+set "PY_ARGS=-3"
+goto :py_ready
 
-if "%~1"=="--test" (
-    echo [QD Single-Photon Finder] Running full pytest suite...
-    set "QT_QPA_PLATFORM=offscreen"
-    %PYTHON_EXE% -m pytest -v
-    exit /b %ERRORLEVEL%
-)
+:use_venv
+set "PY_BIN=%~dp0.venv\Scripts\python.exe"
+goto :py_ready
 
-if "%~1"=="--sim" (
-    echo [QD Single-Photon Finder] Launching GUI in simulation mode...
-    %PYTHON_EXE% gui.py --sim
-    exit /b %ERRORLEVEL%
-)
+:try_python
+where python >nul 2>&1
+if errorlevel 1 goto :no_python
+python -c "import sys; raise SystemExit(0 if sys.version_info>=(3,10) else 1)" >nul 2>&1
+if errorlevel 1 goto :no_python
+set "PY_BIN=python"
+goto :py_ready
 
-if "%~1"=="--cli" (
-    echo [QD Single-Photon Finder] Running headless CLI simulation pipeline...
-    %PYTHON_EXE% main.py --sim --no-dispense --output demo_session
-    exit /b %ERRORLEVEL%
-)
+:no_python
+echo [ERROR] Python 3.10+ not found. Run setup_and_run.bat --install or install Python 3.10+ (64-bit).
+exit /b 1
+
+:do_install
+powershell -ExecutionPolicy Bypass -File "%~dp0install.ps1" %EXTRA_ARGS%
+exit /b %ERRORLEVEL%
+
+:py_ready
+if /I "%MODE%"=="--check" goto :do_check
+if /I "%MODE%"=="--check-hw" goto :do_check_hw
+if /I "%MODE%"=="--test" goto :do_test
+if /I "%MODE%"=="--sim" goto :do_sim
+if /I "%MODE%"=="--cli" goto :do_cli
 
 echo [QD Single-Photon Finder] Launching GUI...
-%PYTHON_EXE% gui.py %*
+"%PY_BIN%" %PY_ARGS% gui.py %*
 exit /b %ERRORLEVEL%
+
+:do_check
+echo [QD Single-Photon Finder] Running environment and driver check...
+"%PY_BIN%" %PY_ARGS% check_environment.py %EXTRA_ARGS%
+exit /b %ERRORLEVEL%
+
+:do_check_hw
+echo [QD Single-Photon Finder] Running environment + read-only hardware probe...
+"%PY_BIN%" %PY_ARGS% check_environment.py --probe-hw %EXTRA_ARGS%
+exit /b %ERRORLEVEL%
+
+:do_test
+echo [QD Single-Photon Finder] Running full pytest suite...
+set "QT_QPA_PLATFORM=offscreen"
+"%PY_BIN%" %PY_ARGS% -m pytest -v %EXTRA_ARGS%
+exit /b %ERRORLEVEL%
+
+:do_sim
+echo [QD Single-Photon Finder] Launching GUI in simulation mode...
+"%PY_BIN%" %PY_ARGS% gui.py --sim %EXTRA_ARGS%
+exit /b %ERRORLEVEL%
+
+:do_cli
+echo [QD Single-Photon Finder] Running headless CLI simulation pipeline...
+"%PY_BIN%" %PY_ARGS% main.py --sim --no-dispense --output demo_session %EXTRA_ARGS%
+exit /b %ERRORLEVEL%
+
+:collect_extra
+shift
+:collect_loop
+if "%~1"=="" goto :eof
+set "EXTRA_ARGS=%EXTRA_ARGS% %1"
+shift
+goto :collect_loop

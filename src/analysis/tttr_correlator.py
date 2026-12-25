@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import struct
 from pathlib import Path
 from typing import Any
@@ -80,12 +81,16 @@ def correlate_t2_timestamps(
     bin_ps = float(bin_ns) * 1000.0
     left_edge_ps = (-half_bins - 0.5) * bin_ps
     right_edge_ps = (half_bins + 0.5) * bin_ps
+    # Keep searchsorted bounds in exact int64 so timestamps > 9,007 s (~2.5 h) do not lose float64 precision
+    left_bound_ps = int(math.floor(left_edge_ps))
+    right_bound_ps = int(math.ceil(right_edge_ps))
+    max_pairs_per_batch = 5_000_000
 
     step = max(1000, int(chunk_size))
     for start in range(0, t0_all.size, step):
         t0 = t0_all[start : start + step]
-        lo = np.searchsorted(t1_all, t0 + left_edge_ps, side="left")
-        hi = np.searchsorted(t1_all, t0 + right_edge_ps, side="right")
+        lo = np.searchsorted(t1_all, t0 + left_bound_ps, side="left")
+        hi = np.searchsorted(t1_all, t0 + right_bound_ps, side="right")
         pair_counts = hi - lo
         valid = pair_counts > 0
         if not np.any(valid):
@@ -94,18 +99,37 @@ def correlate_t2_timestamps(
         v_lo = lo[valid]
         v_counts = pair_counts[valid]
         v_t0 = t0[valid]
-        total_pairs = int(np.sum(v_counts))
 
-        t0_rep = np.repeat(v_t0, v_counts)
-        starts = np.repeat(v_lo, v_counts)
-        cum = np.cumsum(v_counts)
-        offsets = np.arange(total_pairs, dtype=np.int64) - np.repeat(cum - v_counts, v_counts)
-        diffs_ps = t1_all[starts + offsets] - t0_rep
+        # Sub-batch valid t0 entries to bound peak memory under extreme bursts or large lag windows
+        batch_start = 0
+        n_valid = int(v_counts.size)
+        while batch_start < n_valid:
+            running = 0
+            batch_end = batch_start
+            while batch_end < n_valid:
+                c = int(v_counts[batch_end])
+                if batch_end > batch_start and running + c > max_pairs_per_batch:
+                    break
+                running += c
+                batch_end += 1
 
-        bin_idx = np.floor((diffs_ps - left_edge_ps) / bin_ps).astype(np.int64)
-        in_range = (bin_idx >= 0) & (bin_idx < n_bins)
-        if np.any(in_range):
-            counts += np.bincount(bin_idx[in_range], minlength=n_bins)
+            b_lo = v_lo[batch_start:batch_end]
+            b_counts = v_counts[batch_start:batch_end]
+            b_t0 = v_t0[batch_start:batch_end]
+            total_pairs = running
+
+            t0_rep = np.repeat(b_t0, b_counts)
+            starts = np.repeat(b_lo, b_counts)
+            cum = np.cumsum(b_counts, dtype=np.int64)
+            offsets = np.arange(total_pairs, dtype=np.int64) - np.repeat(cum - b_counts, b_counts)
+            diffs_ps = t1_all[starts + offsets] - t0_rep
+
+            bin_idx = np.floor((diffs_ps.astype(np.float64) - left_edge_ps) / bin_ps).astype(np.int64)
+            in_range = (bin_idx >= 0) & (bin_idx < n_bins)
+            if np.any(in_range):
+                counts += np.bincount(bin_idx[in_range], minlength=n_bins)
+
+            batch_start = batch_end
 
     return (tau_ns, counts)
 
@@ -131,33 +155,43 @@ def read_ptu_t2(file_path: str | Path) -> tuple[dict[str, Any], np.ndarray, np.n
             raise ValueError(f"Unsupported PTU file magic: {magic!r}")
         _version = f.read(8)
         tags: dict[str, Any] = {}
+        def _read_exact(n_bytes: int) -> bytes:
+            if n_bytes < 0:
+                raise ValueError(f"Invalid negative field length in PTU header: {n_bytes}")
+            data = f.read(n_bytes)
+            if len(data) != n_bytes:
+                raise ValueError(f"Truncated PTU header (expected {n_bytes} bytes, got {len(data)}).")
+            return data
+
         while True:
-            tag_ident = f.read(32).rstrip(b"\x00").decode("ascii", errors="replace")
-            tag_idx = struct.unpack("<i", f.read(4))[0]
-            tag_type = struct.unpack("<I", f.read(4))[0]
+            tag_ident = _read_exact(32).rstrip(b"\x00").decode("ascii", errors="replace")
+            tag_idx = struct.unpack("<i", _read_exact(4))[0]
+            tag_type = struct.unpack("<I", _read_exact(4))[0]
             if tag_type == tyEmpty8:
-                f.read(8)
+                _read_exact(8)
                 val: Any = None
             elif tag_type == tyBool8:
-                val = bool(struct.unpack("<q", f.read(8))[0])
+                val = bool(struct.unpack("<q", _read_exact(8))[0])
             elif tag_type == tyInt8:
-                val = struct.unpack("<q", f.read(8))[0]
+                val = struct.unpack("<q", _read_exact(8))[0]
             elif tag_type in (tyBitSet64, tyColor8):
-                val = struct.unpack("<Q", f.read(8))[0]
+                val = struct.unpack("<Q", _read_exact(8))[0]
             elif tag_type in (tyFloat8, tyTDateTime):
-                val = struct.unpack("<d", f.read(8))[0]
+                val = struct.unpack("<d", _read_exact(8))[0]
             elif tag_type == tyAnsiString:
-                size = struct.unpack("<q", f.read(8))[0]
-                val = f.read(size).rstrip(b"\x00").decode("ascii", errors="replace")
+                size = struct.unpack("<q", _read_exact(8))[0]
+                val = _read_exact(size).rstrip(b"\x00").decode("ascii", errors="replace")
             elif tag_type == tyWideString:
-                size = struct.unpack("<q", f.read(8))[0]
-                val = f.read(size).decode("utf-16le", errors="replace").rstrip("\x00")
+                size = struct.unpack("<q", _read_exact(8))[0]
+                val = _read_exact(size).decode("utf-16le", errors="replace").rstrip("\x00")
             elif tag_type in (tyFloat8Array, tyBinaryBlob):
-                size = struct.unpack("<q", f.read(8))[0]
+                size = struct.unpack("<q", _read_exact(8))[0]
+                if size < 0:
+                    raise ValueError(f"Invalid negative array/blob size in PTU header: {size}")
                 f.seek(size, 1)
                 val = None
             else:
-                f.read(8)
+                _read_exact(8)
                 val = None
             key = f"{tag_ident}({tag_idx})" if tag_idx != -1 else tag_ident
             tags[key] = val

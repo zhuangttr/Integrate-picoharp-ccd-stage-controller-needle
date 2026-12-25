@@ -188,9 +188,14 @@ class StageJogPanel(QWidget):
 
     def set_limit_um(self, limit_um: float) -> None:
         lim = max(100.0, float(abs(limit_um)))
-        self._limit_um = lim
-        self.target_x_spin.setRange(-lim, lim)
-        self.target_y_spin.setRange(-lim, lim)
+        self.set_limits_xy(-lim, lim, -lim, lim)
+
+    def set_limits_xy(self, x_min: float, x_max: float, y_min: float, y_max: float) -> None:
+        x0, x1 = sorted((float(x_min), float(x_max)))
+        y0, y1 = sorted((float(y_min), float(y_max)))
+        self._limit_um = max(abs(x0), abs(x1), abs(y0), abs(y1))
+        self.target_x_spin.setRange(x0, x1)
+        self.target_y_spin.setRange(y0, y1)
 
     def update_position(self, x_um: float, y_um: float, um_per_pulse: float = 0.01) -> None:
         self.pos_label.setText(f"X: {x_um:+.2f} µm  /  Y: {y_um:+.2f} µm")
@@ -198,10 +203,16 @@ class StageJogPanel(QWidget):
             px = int(round(x_um / um_per_pulse))
             py = int(round(y_um / um_per_pulse))
             self.pulse_label.setText(f"生パルス: X={px:+d}, Y={py:+d} ({um_per_pulse:.4f} µm/pulse)")
+        else:
+            self.pulse_label.setText("生パルス: N/A")
 
     def sync_target_inputs(self, x_um: float, y_um: float) -> None:
+        self.target_x_spin.blockSignals(True)
+        self.target_y_spin.blockSignals(True)
         self.target_x_spin.setValue(float(x_um))
         self.target_y_spin.setValue(float(y_um))
+        self.target_x_spin.blockSignals(False)
+        self.target_y_spin.blockSignals(False)
 
     def set_range_summary(self, text: str) -> None:
         self.range_summary_label.setText(text)
@@ -213,7 +224,7 @@ class StageJogPanel(QWidget):
             self.corner_b_btn.setText(f"角B ({x_um:.0f},{y_um:.0f})")
 
     def set_busy(self, busy: bool) -> None:
-        for btn in (
+        for widget in (
             self.refresh_btn,
             self.up_btn,
             self.down_btn,
@@ -224,5 +235,9 @@ class StageJogPanel(QWidget):
             self.home_btn,
             self.corner_a_btn,
             self.corner_b_btn,
+            self.step_spin,
+            self.target_x_spin,
+            self.target_y_spin,
+            *self._preset_btns,
         ):
-            btn.setEnabled(not busy)
+            widget.setEnabled(not busy)

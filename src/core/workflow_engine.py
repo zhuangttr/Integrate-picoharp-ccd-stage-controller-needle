@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import logging
 import threading
 from typing import Any, Callable
@@ -47,12 +48,14 @@ class WorkflowEngine:
         on_map_updated: Callable[[StitchedMap | None, list[ScatterSpot]], None] | None = None,
         on_g2_updated: Callable[[ScatterSpot, G2Result], None] | None = None,
         on_frame_captured: Callable[[np.ndarray, str], None] | None = None,
+        counter: Any = None,
     ) -> None:
         self.config = config
         self.stage = stage
         self.dispenser = dispenser
         self.camera = camera
         self.picoharp = picoharp
+        self.counter = counter
         self.session_store = session_store
         self.on_progress = on_progress
         self.on_map_updated = on_map_updated
@@ -60,6 +63,8 @@ class WorkflowEngine:
         self.on_frame_captured = on_frame_captured
 
         self._lock = threading.Lock()
+        self._hw_op_lock = threading.Lock()
+        self._stop_gen = 0
         self._stop_event = threading.Event()
         self._emergency_stop = False
         self.calibration_verified: bool = False
@@ -69,31 +74,41 @@ class WorkflowEngine:
         return self._stop_event
 
     def reset_stop(self) -> None:
-        with self._lock:
-            self._emergency_stop = False
-            self._stop_event.clear()
-        for hw in (self.stage, self.dispenser):
-            if hw is not None and hasattr(hw, "reset_stop"):
-                try:
-                    hw.reset_stop()
-                except Exception:
-                    logger.exception("Failed resetting stop flag on %r", hw)
+        with self._hw_op_lock:
+            with self._lock:
+                self._stop_gen += 1
+                self._emergency_stop = False
+                self._stop_event.clear()
+            for hw in (self.stage, self.dispenser):
+                if hw is not None and hasattr(hw, "reset_stop"):
+                    try:
+                        hw.reset_stop()
+                    except Exception:
+                        logger.exception("Failed resetting stop flag on %r", hw)
 
     def request_stop(self, emergency: bool = False) -> None:
         with self._lock:
+            self._stop_gen += 1
+            gen = self._stop_gen
             self._emergency_stop = self._emergency_stop or emergency
             self._stop_event.set()
-        for hw in (self.stage, self.dispenser):
-            if hw is not None and hasattr(hw, "stop"):
-                try:
-                    hw.stop(emergency=emergency)
-                except TypeError:
-                    hw.stop()
-                except Exception:
-                    logger.exception("Failed stopping hardware %r", hw)
+        with self._hw_op_lock:
+            with self._lock:
+                if gen != self._stop_gen or not self._stop_event.is_set():
+                    return
+            for hw in (self.stage, self.dispenser, self.counter):
+                if hw is not None and hasattr(hw, "stop"):
+                    try:
+                        hw.stop(emergency=emergency)
+                    except TypeError:
+                        hw.stop()
+                    except Exception:
+                        logger.exception("Failed stopping hardware %r", hw)
 
     def _check_stop(self, context: str = "") -> None:
-        if self._stop_event.is_set():
+        with self._lock:
+            stopped = self._stop_event.is_set() or self._emergency_stop
+        if stopped:
             raise EmergencyStopError(f"Workflow aborted ({context or 'stop requested'}).")
 
     def _emit_progress(
@@ -205,6 +220,20 @@ class WorkflowEngine:
 
     def run_scatter_scan_only(self) -> tuple[StitchedMap, list[ScatterSpot]]:
         self._check_stop("scatter scan start")
+        try:
+            return self._run_scatter_scan_impl()
+        except Exception as exc:
+            self._log_session_error(exc, WorkflowPhase.SCATTER_SCANNING)
+            raise
+
+    def _log_session_error(self, exc: Exception, phase: WorkflowPhase | str) -> None:
+        if self.session_store is not None and hasattr(self.session_store, "save_error_log"):
+            try:
+                self.session_store.save_error_log(f"{type(exc).__name__}: {exc}", phase=phase)
+            except Exception:
+                logger.exception("Failed saving session error log")
+
+    def _run_scatter_scan_impl(self) -> tuple[StitchedMap, list[ScatterSpot]]:
         if self.dispenser is not None and getattr(self.dispenser, "is_connected", False):
             self.dispenser.retract_needle(stop_event=self._stop_event)
 
@@ -223,6 +252,8 @@ class WorkflowEngine:
                 on_frame=self.on_frame_captured,
             )
             self.config.calibration = cal_res.calibration
+            self.config.camera.width_px = int(cal_res.calibration.image_width_px)
+            self.config.camera.height_px = int(cal_res.calibration.image_height_px)
             if hasattr(self.camera, "calibration"):
                 self.camera.calibration = cal_res.calibration
             self.calibration_verified = True
@@ -233,7 +264,34 @@ class WorkflowEngine:
             )
 
         cal = self.config.calibration
-        if str(getattr(wf, "scan_mode", "bounds")).lower() == "tile_grid":
+        scan_mode = str(getattr(wf, "scan_mode", "bounds")).lower()
+        if scan_mode == "auto_full_x":
+            cur_x, cur_y = self._get_stage_xy()
+            st_cfg = self.config.stage
+            y_lo, y_hi = sorted((float(st_cfg.y_min_um), float(st_cfg.y_max_um)))
+            y_scan = min(y_hi, max(y_lo, float(cur_y)))
+            layout = ScatterStitcher.estimate_stage_limit_x_layout(
+                st_cfg.x_min_um,
+                st_cfg.x_max_um,
+                cal,
+                overlap_ratio=self.config.camera.overlap_ratio,
+            )
+            tiles = ScatterStitcher.compute_stage_limit_x_strip(
+                st_cfg.x_min_um,
+                st_cfg.x_max_um,
+                y_scan,
+                cal,
+                overlap_ratio=self.config.camera.overlap_ratio,
+                current_x_um=cur_x,
+            )
+            self._emit_progress(
+                WorkflowPhase.SCATTER_SCANNING,
+                f"自動フルスキャン計画: 1視野 A={layout['fov_x_um']:.1f} µm / "
+                f"ステージX範囲 B={layout['span_x_um']:.0f} µm → {len(tiles)} 枚撮影開始 (Y={y_scan:.1f} µm 固定)",
+                current_index=0,
+                total_items=len(tiles),
+            )
+        elif scan_mode == "tile_grid":
             cx, cy = self._get_stage_xy()
             tiles = ScatterStitcher.compute_adjacent_tile_grid(
                 cx,
@@ -265,6 +323,26 @@ class WorkflowEngine:
             )
             sx, sy = self._move_stage(pt.x_um, pt.y_um)
             frame = self.camera.capture_frame(sx, sy)
+            fh, fw = frame.image.shape[:2]
+            if (fw, fh) != (cal.image_width_px, cal.image_height_px):
+                logger.warning(
+                    "Captured frame size %dx%d differs from calibration %dx%d; invalidating calibration_verified and scaling laser_center_px.",
+                    fw,
+                    fh,
+                    cal.image_width_px,
+                    cal.image_height_px,
+                )
+                sx_ratio = fw / max(1, cal.image_width_px)
+                sy_ratio = fh / max(1, cal.image_height_px)
+                cal.laser_center_px = (
+                    float(cal.laser_center_px[0] * sx_ratio),
+                    float(cal.laser_center_px[1] * sy_ratio),
+                )
+                cal.image_width_px = int(fw)
+                cal.image_height_px = int(fh)
+                self.config.camera.width_px = int(fw)
+                self.config.camera.height_px = int(fh)
+                self.calibration_verified = False
             if self.on_frame_captured is not None:
                 self.on_frame_captured(
                     frame.image,
@@ -279,11 +357,16 @@ class WorkflowEngine:
             sigma_threshold=wf.spot_sigma_threshold,
             min_separation_um=wf.min_spot_separation_um,
             max_spots=wf.max_candidates,
+            fiber_band_only=bool(getattr(wf, "fiber_band_only", False)),
+            fiber_band_half_px=int(getattr(wf, "fiber_band_half_px", 120)),
+            fiber_y_hint_px=float(cal.laser_center_px[1]),
+            sort_by_x=(scan_mode == "auto_full_x"),
         )
 
         if self.on_map_updated is not None:
-            self.on_map_updated(stitched_map, spots)
+            self.on_map_updated(stitched_map, [copy.deepcopy(s) for s in spots])
         if self.session_store is not None:
+            self.session_store.save_summary_csv(spots)
             self.session_store.save_stitched_map_async(stitched_map, spots)
             self.session_store.save_checkpoint(spots, WorkflowPhase.SPOT_DETECTION)
 
@@ -316,9 +399,19 @@ class WorkflowEngine:
                 single_photon_count=sp_hits,
             )
 
+            align_detector = (
+                self.counter
+                if (
+                    self.config.counter.enabled
+                    and self.config.counter.use_for_alignment
+                    and self.counter is not None
+                    and getattr(self.counter, "is_connected", False)
+                )
+                else self.picoharp
+            )
             align = AutoAligner.align_spot(
                 self.stage,
-                self.picoharp,
+                align_detector,
                 spot.stage_x_um,
                 spot.stage_y_um,
                 search_radius_um=wf.align_search_radius_um,
@@ -335,7 +428,7 @@ class WorkflowEngine:
                 spot.status = SpotStatus.LOW_SIGNAL
                 spot.notes = align.reason
                 if self.on_map_updated is not None:
-                    self.on_map_updated(stitched_map, ordered)
+                    self.on_map_updated(stitched_map, [copy.deepcopy(s) for s in ordered])
                 if self.session_store is not None:
                     self.session_store.save_checkpoint(ordered, WorkflowPhase.ALIGNING)
                 continue
@@ -345,10 +438,12 @@ class WorkflowEngine:
             cum_counts: np.ndarray | None = None
             tau_ns: np.ndarray | None = None
             elapsed_acq = 0.0
-            ch0_sum = 0.0
-            ch1_sum = 0.0
-            chunks = 0
+            ch0_time_sum = 0.0
+            ch1_time_sum = 0.0
             g2_res: G2Result | None = None
+
+            if wf.screen_max_s > 0.0 and wf.screen_chunk_s <= 0.0:
+                raise ValueError(f"screen_chunk_s must be positive, got {wf.screen_chunk_s}")
 
             while elapsed_acq < wf.screen_max_s - 1e-6:
                 self._check_stop(f"g2 screening spot #{spot.spot_id}")
@@ -359,15 +454,14 @@ class WorkflowEngine:
                 tau_ns = tau_chunk
                 cum_counts = counts_chunk.astype(np.int64) if cum_counts is None else (cum_counts + counts_chunk)
                 elapsed_acq += chunk_s
-                ch0_sum += r0
-                ch1_sum += r1
-                chunks += 1
+                ch0_time_sum += float(r0) * chunk_s
+                ch1_time_sum += float(r1) * chunk_s
 
                 g2_res = G2Analyzer.analyze_histogram(
                     tau_ns,
                     cum_counts,
-                    ch0_sum / chunks,
-                    ch1_sum / chunks,
+                    ch0_time_sum / elapsed_acq,
+                    ch1_time_sum / elapsed_acq,
                     elapsed_acq,
                     excitation_mode=mode,
                     pulse_period_ns=ph_cfg.pulse_period_ns,
@@ -432,27 +526,32 @@ class WorkflowEngine:
                     if self.on_g2_updated is not None:
                         self.on_g2_updated(spot, g2_res)
 
-            if (
-                g2_res is not None
-                and g2_res.decision == "single_photon"
+            if g2_res is None:
+                spot.status = SpotStatus.SKIPPED
+                spot.notes = "g(2) screening skipped (screen_max_s <= 0)."
+            elif (
+                g2_res.decision == "single_photon"
                 and g2_res.is_single_photon
                 and g2_res.g2_zero < wf.single_photon_threshold
             ):
                 spot.status = SpotStatus.SINGLE_PHOTON
                 sp_hits += 1
-            elif g2_res is not None and g2_res.decision == "low_signal":
+            elif g2_res.decision == "low_signal":
                 spot.status = SpotStatus.LOW_SIGNAL
-            elif g2_res is not None and g2_res.decision == "inconclusive":
+            elif g2_res.decision == "inconclusive":
                 spot.status = SpotStatus.SKIPPED
                 spot.notes = (
                     f"Inconclusive g2(0)={g2_res.g2_zero:.2f}±{g2_res.g2_zero_err:.2f} "
                     f"(upper bound >= {wf.single_photon_threshold:.2f})"
                 )
-            else:
+            elif g2_res.decision == "multi_photon":
                 spot.status = SpotStatus.MULTI_PHOTON
+            else:
+                spot.status = SpotStatus.SKIPPED
+                spot.notes = f"Unclassified g2(0) decision: {g2_res.decision}"
 
             if self.on_map_updated is not None:
-                self.on_map_updated(stitched_map, ordered)
+                self.on_map_updated(stitched_map, [copy.deepcopy(s) for s in ordered])
             if self.session_store is not None:
                 self.session_store.save_spot_result_async(spot, spot.g2_result)
                 self.session_store.save_checkpoint(ordered, WorkflowPhase.G2_SCREENING)
@@ -476,32 +575,35 @@ class WorkflowEngine:
         self,
         wait_for_resume: Callable[[WorkflowPhase, str], bool] | None = None,
     ) -> tuple[StitchedMap, list[ScatterSpot]]:
-        self.reset_stop()
+        self._check_stop("full pipeline start")
         wf = self.config.workflow
+        try:
+            if wf.enable_dispense_step and self.dispenser is not None and self.config.dispenser.enabled:
+                self.run_dispense_only()
 
-        if wf.enable_dispense_step and self.dispenser is not None and self.config.dispenser.enabled:
-            self.run_dispense_only()
+            if wf.pause_for_red_laser and wait_for_resume is not None:
+                self._emit_progress(WorkflowPhase.WAIT_RED_LASER, "Switch ON red scattering laser, then resume.")
+                if not wait_for_resume(
+                    WorkflowPhase.WAIT_RED_LASER,
+                    "赤色散乱レーザーを入射し、ThorCam 観察光路にセットしたら「続行」を押してください。",
+                ):
+                    raise EmergencyStopError("User cancelled at red-laser switch pause.")
 
-        if wf.pause_for_red_laser and wait_for_resume is not None:
-            self._emit_progress(WorkflowPhase.WAIT_RED_LASER, "Switch ON red scattering laser, then resume.")
-            if not wait_for_resume(
-                WorkflowPhase.WAIT_RED_LASER,
-                "赤色散乱レーザーを入射し、ThorCam 観察光路にセットしたら「続行」を押してください。",
-            ):
-                raise EmergencyStopError("User cancelled at red-laser switch pause.")
+            stitched_map, spots = self.run_scatter_scan_only()
 
-        stitched_map, spots = self.run_scatter_scan_only()
+            if wf.pause_for_excitation_laser and wait_for_resume is not None:
+                self._emit_progress(
+                    WorkflowPhase.WAIT_EXCITATION_LASER,
+                    f"Detected {len(spots)} scatter spots. Switch to excitation laser & SPCM, then resume.",
+                )
+                if not wait_for_resume(
+                    WorkflowPhase.WAIT_EXCITATION_LASER,
+                    f"{len(spots)} 個の散乱スポットを検出しました。励起レーザーと SPCM/PicoHarp 光路に切り替えたら「続行」を押してください。",
+                ):
+                    raise EmergencyStopError("User cancelled at excitation-laser switch pause.")
 
-        if wf.pause_for_excitation_laser and wait_for_resume is not None:
-            self._emit_progress(
-                WorkflowPhase.WAIT_EXCITATION_LASER,
-                f"Detected {len(spots)} scatter spots. Switch to excitation laser & SPCM, then resume.",
-            )
-            if not wait_for_resume(
-                WorkflowPhase.WAIT_EXCITATION_LASER,
-                f"{len(spots)} 個の散乱スポットを検出しました。励起レーザーと SPCM/PicoHarp 光路に切り替えたら「続行」を押してください。",
-            ):
-                raise EmergencyStopError("User cancelled at excitation-laser switch pause.")
-
-        final_spots = self.run_single_photon_search_only(spots, stitched_map=stitched_map)
-        return stitched_map, final_spots
+            final_spots = self.run_single_photon_search_only(spots, stitched_map=stitched_map)
+            return stitched_map, final_spots
+        except Exception as exc:
+            self._log_session_error(exc, WorkflowPhase.ERROR)
+            raise

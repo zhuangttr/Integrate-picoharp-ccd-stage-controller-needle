@@ -3,6 +3,7 @@ from __future__ import annotations
 import importlib
 import os
 import platform
+import struct
 import subprocess
 import sys
 from dataclasses import dataclass, field
@@ -74,13 +75,37 @@ class EnvironmentChecker:
         Path(r"C:\Windows\System32\uc480_64.dll"),
         Path(r"C:\Program Files\Thorlabs\Scientific Imaging\DCx Camera Support\Develop\Lib\uc480_64.dll"),
         Path(r"C:\Program Files\Thorlabs\Scientific Imaging\ThorCam\uc480_64.dll"),
+        Path(r"C:\Program Files (x86)\Thorlabs\Scientific Imaging\DCx Camera Support\Develop\Lib\uc480_64.dll"),
+        Path(r"C:\Program Files (x86)\Thorlabs\Scientific Imaging\ThorCam\uc480_64.dll"),
     )
 
     PICOHARP_DLL_CANDIDATES: tuple[Path, ...] = (
         Path(r"C:\Windows\System32\phlib64.dll"),
         Path(r"C:\Program Files\PicoQuant\PicoHarp 300\phlib64.dll"),
         Path(r"C:\Program Files\PicoQuant\PicoHarp 300 v3.0\phlib64.dll"),
+        Path(r"C:\Program Files\PicoQuant\PicoHarp 300 Software\phlib64.dll"),
+        Path(r"C:\Program Files\PicoQuant\PHLib\phlib64.dll"),
+        Path(r"C:\Program Files\PicoQuant\PH300-PHLibv30\demos\64\c\TTTRmode\PHLib64.dll"),
         Path(r"C:\Program Files (x86)\PicoQuant\PicoHarp 300\phlib64.dll"),
+    )
+
+    PNP_ERROR_KEYWORDS: tuple[str, ...] = (
+        "picoharp",
+        "pqusb",
+        "thor",
+        "uc480",
+        "ids",
+        "usb",
+        "serial",
+        "prolific",
+        "ftdi",
+        "07aa",
+        "0557",
+        "067b",
+        "0403",
+        "1313",
+        "1409",
+        "0e0d",
     )
 
     TSI_ZIP_PATH: Path = Path(
@@ -98,7 +123,8 @@ class EnvironmentChecker:
                 continue
             if stage_port is None and any(k in text for k in ("aten", "0557:2008", "ftdi", "0403:")):
                 stage_port = dev
-            if disp_port is None and any(k in text for k in ("prolific", "corega", "07aa:002a", "067b:")):
+                continue
+            if disp_port is None and dev != stage_port and any(k in text for k in ("prolific", "corega", "07aa:002a", "067b:")):
                 disp_port = dev
         return (stage_port, disp_port)
 
@@ -109,17 +135,39 @@ class EnvironmentChecker:
         self._check_external_dlls(report)
         self._check_com_ports(report)
         self._check_windows_pnp_errors(report)
+        self._check_windows_hvci(report)
         if probe_hardware:
             self._probe_connected_hardware(report)
         return report
 
-    def generate_recommended_config(self, report: DiagnosticReport, output_path: Path) -> Path:
-        """診断結果（自動検出した COM ポート等）を反映した初期 config.json を生成する。"""
+    def generate_recommended_config(
+        self,
+        report: DiagnosticReport,
+        output_path: Path,
+        force_hardware: bool = False,
+    ) -> Path:
+        """診断結果（自動検出した COM ポート・DLL 等）を反映した初期 config.json を生成する。
+
+        ``force_hardware=False`` の場合、ポートまたは DLL が未検出の機器は安全のため
+        ``simulation=True`` のままにする。
+        """
         cfg = AppConfig()
-        cfg.stage.simulation = False
-        cfg.camera.simulation = False
-        cfg.picoharp.simulation = False
-        cfg.dispenser.simulation = False
+        camera_detected = any(
+            item.status == "OK"
+            and item.category in ("DLL", "SDK")
+            and any(k in item.name.lower() for k in ("thorcam", "uc480", "thorlabs_tsi_sdk"))
+            for item in report.items
+        )
+        picoharp_detected = any(
+            item.status == "OK"
+            and item.category == "DLL"
+            and any(k in item.name.lower() for k in ("picoharp", "phlib"))
+            for item in report.items
+        )
+        cfg.stage.simulation = not (force_hardware or bool(report.detected_stage_port))
+        cfg.dispenser.simulation = not (force_hardware or bool(report.detected_dispenser_port))
+        cfg.camera.simulation = not (force_hardware or camera_detected)
+        cfg.picoharp.simulation = not (force_hardware or picoharp_detected)
         if report.detected_stage_port:
             cfg.stage.port = report.detected_stage_port
         if report.detected_dispenser_port:
@@ -129,25 +177,37 @@ class EnvironmentChecker:
         cfg.workflow.scan_tiles_y = 1
         cfg.workflow.auto_calibrate_before_scan = True
         cfg.workflow.cal_step_um = 20.0
+        cfg.workflow.enable_dispense_step = bool(force_hardware or report.detected_dispenser_port)
         cfg.camera.overlap_ratio = 0.10
         cfg.save(output_path)
         return output_path
 
     def _check_python(self, report: DiagnosticReport) -> None:
         ver = sys.version_info
-        ver_str = f"{ver.major}.{ver.minor}.{ver.micro} ({sys.executable})"
-        if (ver.major, ver.minor) >= (3, 10):
-            report.items.append(CheckItem("Python", "実行環境", "OK", ver_str))
-        else:
+        bits = struct.calcsize("P") * 8
+        ver_str = f"{ver.major}.{ver.minor}.{ver.micro} ({bits}-bit, {sys.executable})"
+        if (ver.major, ver.minor) < (3, 10):
             report.items.append(
                 CheckItem(
                     "Python",
                     "実行環境",
                     "NG",
                     ver_str,
-                    "Python 3.10 以上をインストールして仮想環境を再作成してください。",
+                    "Python 3.10 以上 (64-bit) をインストールして仮想環境を再作成してください。",
                 )
             )
+        elif bits != 64:
+            report.items.append(
+                CheckItem(
+                    "Python",
+                    "実行環境",
+                    "NG",
+                    ver_str,
+                    "64-bit 版 Python (3.10+) を使用してください（uc480_64.dll / phlib64.dll は 64-bit 専用）。",
+                )
+            )
+        else:
+            report.items.append(CheckItem("Python", "実行環境", "OK", ver_str))
 
     def _check_packages(self, report: DiagnosticReport) -> None:
         missing: list[str] = []
@@ -240,43 +300,88 @@ class EnvironmentChecker:
     def _check_windows_pnp_errors(self, report: DiagnosticReport) -> None:
         if platform.system().lower() != "windows":
             return
+        kw_regex = "|".join(self.PNP_ERROR_KEYWORDS)
+        cmd = (
+            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+            f"$pat = '{kw_regex}'; "
+            "Get-CimInstance Win32_PnPEntity -ErrorAction Stop | "
+            "Where-Object { $_.ConfigManagerErrorCode -ne 0 } | "
+            "ForEach-Object { \"$($_.Name) [Err=$($_.ConfigManagerErrorCode)] ($($_.DeviceID))\" } | "
+            "Where-Object { $_ -imatch $pat } | "
+            "Select-Object -First 8"
+        )
         try:
-            cmd = (
-                "Get-CimInstance Win32_PnPEntity | "
-                "Where-Object { $_.ConfigManagerErrorCode -ne 0 } | "
-                "Select-Object -First 8 Name,ConfigManagerErrorCode,DeviceID | "
-                "ForEach-Object { \"$($_.Name) [Err=$($_.ConfigManagerErrorCode)] ($($_.DeviceID))\" }"
-            )
             proc = subprocess.run(
                 ["powershell", "-NoProfile", "-Command", cmd],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=8,
                 check=False,
             )
-            lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
-            relevant = [
-                ln
-                for ln in lines
-                if any(
-                    k in ln.lower()
-                    for k in ("picoharp", "pqusb", "thor", "usb", "serial", "07aa", "0557", "1409", "0e0d")
+        except Exception as exc:
+            report.items.append(CheckItem("Driver", "Windows USBドライバ状態", "SKIP", f"PnP 状態確認をスキップ: {exc}"))
+            return
+
+        if proc.returncode != 0:
+            err_lines = [ln.strip() for ln in (proc.stderr or proc.stdout or "").splitlines() if ln.strip()]
+            detail = err_lines[0] if err_lines else f"exit={proc.returncode}"
+            report.items.append(
+                CheckItem(
+                    "Driver",
+                    "Windows USBドライバ状態",
+                    "SKIP",
+                    f"PnP 状態確認に失敗 ({detail})",
+                    "PowerShell / WMI (CIM) の実行権限を確認してください。",
                 )
-            ]
-            if relevant:
-                report.items.append(
-                    CheckItem(
-                        "Driver",
-                        "Windows デバイス異常",
-                        "WARN",
-                        " / ".join(relevant[:4]),
-                        "Err=28 はドライバ未導入、PicoHarp の Err=39 は Windows 11 メモリ整合性 OFF + Updated Driver が必要です（docs/DEVELOPMENT_HISTORY.md 参照）。",
-                    )
+            )
+            return
+
+        relevant = [ln.strip() for ln in (proc.stdout or "").splitlines() if ln.strip()]
+        if relevant:
+            report.items.append(
+                CheckItem(
+                    "Driver",
+                    "Windows デバイス異常",
+                    "WARN",
+                    " / ".join(relevant[:4]),
+                    "Err=28 はドライバ未導入、PicoHarp の Err=39 は Windows 11 メモリ整合性 OFF + Updated Driver が必要です（docs/DEVELOPMENT_HISTORY.md 参照）。",
                 )
-            else:
-                report.items.append(CheckItem("Driver", "Windows USBドライバ状態", "OK", "関連デバイスの異常コードなし"))
-        except Exception:
-            report.items.append(CheckItem("Driver", "Windows USBドライバ状態", "SKIP", "PnP 状態確認をスキップ"))
+            )
+        else:
+            report.items.append(CheckItem("Driver", "Windows USBドライバ状態", "OK", "関連デバイスの異常コードなし"))
+
+    def _check_windows_hvci(self, report: DiagnosticReport) -> None:
+        if platform.system().lower() != "windows":
+            return
+        try:
+            import winreg
+
+            key_path = r"SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity"
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, key_path) as key:
+                enabled, _ = winreg.QueryValueEx(key, "Enabled")
+        except FileNotFoundError:
+            report.items.append(CheckItem("Driver", "Windows メモリ整合性 (HVCI)", "OK", "未設定（無効）"))
+            return
+        except Exception as exc:
+            report.items.append(
+                CheckItem("Driver", "Windows メモリ整合性 (HVCI)", "SKIP", f"状態取得不可: {exc}")
+            )
+            return
+
+        if int(enabled) == 1:
+            report.items.append(
+                CheckItem(
+                    "Driver",
+                    "Windows メモリ整合性 (HVCI)",
+                    "WARN",
+                    "有効 (Enabled=1) — PicoHarp 300 で Err=39 が発生する可能性があります",
+                    "PicoHarp 300 使用時に Err=39 が出る場合は、Windows セキュリティ → コア分離 → メモリ整合性を OFF にして再起動し、Updated Windows Driver を適用してください。",
+                )
+            )
+        else:
+            report.items.append(CheckItem("Driver", "Windows メモリ整合性 (HVCI)", "OK", "無効 (Enabled=0)"))
 
     def _probe_connected_hardware(self, report: DiagnosticReport) -> None:
         """実機に対して安全な読み取り専用接続テストを実行（ステージ・ニードルは駆動しない）。"""

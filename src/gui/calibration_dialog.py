@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from typing import Optional
 
 from PySide6.QtCore import Qt
@@ -114,7 +115,9 @@ class CalibrationDialog(QDialog):
             sx, sy = cal.pixel_to_stage_um(u0 + du, v0 + dv, 0.0, 0.0)
             self.add_point_row(u0 + du, v0 + dv, sx, sy)
 
-        self.add_row_btn.clicked.connect(lambda: self.add_point_row(u0, v0, 0.0, 0.0))
+        self.add_row_btn.clicked.connect(
+            lambda: self.add_point_row(self.u_laser_spin.value(), self.v_laser_spin.value(), 0.0, 0.0)
+        )
         self.remove_row_btn.clicked.connect(self._remove_selected_row)
         self.compute_btn.clicked.connect(self._on_compute_clicked)
         self.button_box.accepted.connect(self._on_accept)
@@ -145,7 +148,13 @@ class CalibrationDialog(QDialog):
             vals = []
             for c in range(4):
                 it = self.points_table.item(r, c)
-                vals.append(float(it.text()) if it and it.text().strip() else 0.0)
+                raw = it.text().strip() if it is not None else ""
+                if not raw:
+                    raise ValueError(f"対応点テーブルの {r + 1} 行目・{c + 1} 列目が空欄です。数値を入力してください。")
+                val = float(raw)
+                if not math.isfinite(val):
+                    raise ValueError(f"対応点テーブルの {r + 1} 行目・{c + 1} 列目に有限でない値があります: {raw}")
+                vals.append(val)
             px_pts.append((vals[0], vals[1]))
             st_pts.append((sign * vals[2], sign * vals[3]))
         return px_pts, st_pts
